@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "skipLibCheck": true,
+    "strict": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "declaration": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "types": [],
+    "jsx": "react-jsx",
+    "paths": {
+      "@mozhi/core": [
+        "../core/dist/index.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/index.tsx",
+    "src/embed.ts",
+    "src/options.ts",
+    "src/runtime-code.d.ts"
+  ]
+}

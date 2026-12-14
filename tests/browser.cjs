@@ -1,0 +1,187 @@
+// Run against local servers only, in a fresh ephemeral Chromium profile.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { chromium } = require("playwright");
+const app = process.env.MOZHI_WEB || "http://127.0.0.1:5379";
+const demo = process.env.MOZHI_DEMO || "http://127.0.0.1:5380";
+const button = (root, name) => root.getByRole("button", { name, exact: true });
+const scene = {
+  pngId: "do-not-overwrite", background: "#ffffff",
+  shapes: [{ id: "sample", type: "rect", x: 30, y: 50, w: 130, h: 70, strokeWidth: 2, fill: "#fffdf8", stroke: "#23262e", text: "共同绘制" }],
+};
+const file = (name, data) => ({ name, mimeType:"application/json", buffer:Buffer.from(JSON.stringify(data)) });
+
+async function run() {
+  const browser = await chromium.launch({ executablePath: process.env.MOZHI_BROWSER || undefined });
+  const p = await browser.newPage({ viewport: { width: 1360, height: 820 }, acceptDownloads: true });
+  p.setDefaultTimeout(7200);
+  const errors = [];
+  p.on("pageerror", e => { console.error(e.message.slice(0,250)); errors.push(e.message); });
+  p.on("console", m => { if (m.type() === "error") console.log("console:",m.text().slice(0,140)); });
+  p.on("dialog", d => d.accept());
+  fs.mkdirSync(".test-results", {recursive:true});
+  try {
+    await p.goto(app);
+    await p.getByText("开始你的写作", {exact:true}).waitFor();
+    assert.equal(await p.getByLabel("笔记正文", {exact:true}).count(), 0);
+    const counts = await p.evaluate(async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("mozhi-db");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const stores = ["notes", "folders", "attachments"];
+      const tx = db.transaction(stores, "readonly");
+      try {
+        return await Promise.all(stores.map(name => new Promise((resolve, reject) => {
+          const count = tx.objectStore(name).count();
+          count.onsuccess = () => resolve(count.result);
+          count.onerror = () => reject(count.error);
+        })));
+      } finally { db.close(); }
+    });
+    assert.deepEqual(counts, [0, 0, 0]);
+    console.log("OK new browser has no notes, folders or attachments");
+    await button(p,"新建笔记").first().click();
+    const legacy = await p.evaluate(async () => {
+      const databases = await indexedDB.databases();
+      return databases.filter(db => db.name === "mozhi-db").map(db => db.version);
+    });
+    assert.deepEqual(legacy,[2]);
+    await p.getByLabel("笔记正文",{exact:true}).waitFor();
+    await p.route("**/functions/v1/app/ai", route => route.fulfill({ status: 503, json: { code:"ai_not_configured" } }));
+    await p.route("**/models", route => route.fulfill({json:{data:[{id:"mock-local"}]}}));
+    await p.evaluate(() => localStorage.setItem("mozhi-ai-models", JSON.stringify({activeId:"builtin",models:[
+      { id:"mock", name:"本地测试模型", model:"mock-local", baseUrl:"http://127.0.0.1:11434/v1", apiKey:"" }
+    ]})));
+    await button(p,"AI 助手").click();
+    assert.equal(await button(p,"切换模型").count(),0);
+    assert.equal(await button(p,"AI 设置").count(),0);
+    await button(p,"大模型管理").click();
+    await button(p,"使用模型 本地测试模型").click();
+    await p.getByRole("dialog").getByText("使用中",{exact:true}).waitFor();
+    await button(p,"完成").click();
+    assert.match(await button(p,"大模型管理").getAttribute("title"),/本地测试模型/);
+    await p.screenshot({path:".test-results/model.png"});
+    await button(p,"大模型管理").click();
+    await button(p,"使用内置云端 AI").click();
+    await button(p,"删除模型 本地测试模型").click();
+    await button(p,"添加模型").click();
+    await p.getByText("模型 Model",{exact:true}).waitFor();
+    await p.keyboard.press("Escape");
+    await button(p,"关闭 AI 助手").click();
+    console.log("OK model management");
+    await button(p,"画图").click();
+    const open = button(p,"打开");
+    const png = button(p,"导出 PNG");
+    assert.ok((await open.boundingBox()).y < (await png.boundingBox()).y);
+    const choose = async (input) => {
+      const picker = p.waitForEvent("filechooser");
+      await open.click();
+      await (await picker).setFiles(input);
+    };
+    await choose(file("sample.json",scene));
+    await p.getByText(/1 个对象/).waitFor();
+    await p.screenshot({path:".test-results/drawing.png"});
+    await choose(file("invalid.json",{ shapes:[{type:"unknown"}] }));
+    await p.getByText(/无法识别画图/).first().waitFor();
+    await p.getByText(/1 个对象/).waitFor();
+    const download = p.waitForEvent("download");
+    await png.click();
+    const bytes = fs.readFileSync(await (await download).path());
+    assert.ok(bytes.includes(Buffer.from("MoZhi.Scene")));
+    assert.ok(!bytes.includes(Buffer.from("do-not-overwrite")));
+    await button(p,"设置").click();
+    await p.getByRole("switch", {name:"PNG 保留可编辑图形"}).click();
+    const flatDownload = p.waitForEvent("download");
+    await png.click();
+    const flattened = fs.readFileSync(await (await flatDownload).path());
+    assert.ok(!flattened.includes(Buffer.from("MoZhi.Scene")));
+    await button(p,"设置").click();
+    await button(p,"清空画布").click();
+    await choose({ name:"share.png", mimeType:"image/png", buffer:bytes });
+    await p.getByText(/1 个对象/).waitFor();
+    const plain = flattened;
+    await choose({ name:"flat.png", mimeType:"image/png", buffer:plain });
+    await p.getByText(/底图 · 0 个对象/).waitFor();
+    await button(p,"撤销").click();
+    await p.getByText(/1 个对象/).waitFor();
+    await button(p,"插入到笔记").click();
+    await p.locator("img.mozhi-draw").last().waitFor();
+    await p.reload();
+    await p.locator("img.mozhi-draw").last().click();
+    await p.getByText(/1 个对象/).waitFor();
+    console.log("OK open, reject invalid, PNG roundtrip, flat image, undo, save and reopen");
+    await p.goto(demo);
+    const editor = p.frameLocator('iframe[title="墨知编辑器"]');
+    const input = editor.getByLabel("笔记正文",{exact:true});
+    await input.waitFor();
+    await input.fill("外部页面的内容");
+    await input.press("End");
+    await input.pressSequentially("12345");
+    assert.equal(await p.locator("pre").textContent(),"外部页面的内容12345");
+    await p.frameLocator('iframe[title="墨知知识图谱"]').locator("canvas").waitFor();
+    const book = p.frameLocator('iframe[title="墨知笔记"]');
+    assert.equal(await button(book,"AI 助手").count(),0);
+    await button(book,"新建笔记").first().click();
+    await book.getByLabel("笔记正文",{exact:true}).fill("书内保存");
+    await p.waitForTimeout(300);
+    await p.reload();
+    assert.equal(await book.getByLabel("笔记正文",{exact:true}).inputValue(),"书内保存");
+    await p.screenshot({path:".test-results/demo.png", fullPage:true});
+    console.log("OK packaged notebook, controlled editor and graph in host");
+    await p.goto(app + "/examples/html-demo/index.html");
+    const embedded = p.frameLocator("mozhi-notebook iframe");
+    await button(embedded,"画图").waitFor();
+    await p.evaluate(() => {
+      const host = document.createElement("mozhi-notebook");
+      host.setAttribute("workspace-id","second");
+      host.setAttribute("theme","dark");
+      document.body.append(host);
+    });
+    const second = p.frameLocator("mozhi-notebook:nth-of-type(2) iframe");
+    const first = p.frameLocator("mozhi-notebook:first-of-type iframe");
+    await button(second,"新建笔记").first().click();
+    await second.getByLabel("笔记正文",{exact:true}).fill("第二实例");
+    assert.equal(await first.getByLabel("笔记正文",{exact:true}).count(),0);
+    assert.equal(await second.locator("html").getAttribute("data-theme"),"dark");
+    assert.equal(await first.locator("html").getAttribute("data-theme"),"light");
+    assert.equal(await p.locator("html").getAttribute("data-theme"),null);
+    await p.evaluate(()=>document.querySelectorAll("mozhi-notebook")[1].remove());
+    await button(first,"画图").click();
+    await button(first,"打开").waitFor();
+    await p.evaluate(async () => {
+      const { mountMozhi } = await import("/packages/react/dist/embed.js");
+      const { createMemoryStorage } = await import("/packages/core/dist/index.js");
+      const target = document.createElement("div");
+      target.style.height = "640px";
+      document.body.append(target);
+      const storage = createMemoryStorage();
+      window.readExternal = () => storage.loadAll();
+      window.externalBook = mountMozhi(target, {mode:"notebook",workspaceId:"custom", storage,
+        title:"外部存储测试", features:{ sidebar:false, drawing:false, graph:false, export:false },
+        aiEndpoint: "/mock-ai", onNoteChange: note => { window.lastNote = note; }});
+    });
+    const custom = p.frameLocator('iframe[title="外部存储测试"]');
+    await button(custom, "新建笔记").first().click();
+    await custom.getByLabel("笔记正文",{exact:true}).fill("外部数据");
+    await p.waitForFunction(async () => (await window.readExternal()).notes[0]?.content === "外部数据");
+    assert.equal(await p.evaluate(() => window.lastNote.content),"外部数据");
+    assert.equal(await button(custom, "画图").count(),0);
+    assert.equal(await button(custom, "知识图谱").count(),0);
+    await p.route("**/mock-ai", route => route.fulfill({ contentType:"text/event-stream",
+      body: "event: delta\ndata: {\"text\":\"模拟回复\"}\n\nevent: done\ndata: {\"text\":\"模拟回复\"}\n\n" }));
+    await button(custom, "AI 助手").click();
+    await custom.getByLabel("自由对话输入",{exact:true}).fill("测试");
+    await button(custom, "发送").click();
+    await custom.getByText("模拟回复",{exact:true}).first().waitFor();
+    await p.evaluate(() => window.externalBook.destroy());
+    console.log("OK custom storage, change event, feature flags and mock AI endpoint");
+    assert.deepEqual(errors,[]);
+    console.log("OK HTML element, multiple instances, theme and data isolation, disposal");
+  } catch (e) {
+    await p.screenshot({path:".test-results/error.png"});
+    throw e;
+  } finally { await browser.close(); }
+}
+run().catch(e => {console.error(e);process.exitCode=1;});

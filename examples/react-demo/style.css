@@ -1,0 +1,9 @@
+body { color:#292721; font-family: "Microsoft YaHei", sans-serif; }
+main { width:min(1180px,94%);margin:28px auto 60px; }
+header { display:flex; gap:16px; align-items:center; padding:0 0 18px; border-bottom:1px solid #d9d5c9; }
+header b { font: bold 22px serif; color:#ac382b; }
+h1, h2 { font-family:serif;margin-bottom:8px; }
+p, small, summary, header span { color:#6a675e;font:14px/1.6 sans-serif; }
+section { overflow:hidden; border-radius:12px; border:1px solid #ddd7cc; background:#fff; }
+.pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:24px; }
+.pair>div { min-width:0; } pre { white-space:pre-wrap;overflow-wrap:anywhere; } summary { cursor:pointer;margin-top:14px; }
