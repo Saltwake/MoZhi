@@ -1151,7 +1151,7 @@ export function DrawingBoard() {
       setScene(cloneScene(sceneRef.current));
       scheduleRender();
     }
-    if (g.mode === "create-box" || g.mode === "create-line" || g.mode === "pen") setTool("select");
+    if (g.mode === "create-box" || g.mode === "create-line") setTool("select");
     // A plain click (no drag) on a shape starts typing right inside it.
     if (g.mode === "move" && !g.moved) {
       const s = sceneRef.current.shapes.find((x) => x.id === g.id);

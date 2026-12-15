@@ -1,7 +1,7 @@
 {
   "name": "@mozhi/react",
   "description": "墨知笔记本、Markdown 编辑器、知识图谱组件及浏览器嵌入入口",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "license": "MIT",
   "files": [
@@ -20,7 +20,7 @@
     }
   },
   "dependencies": {
-    "@mozhi/core": "0.1.0"
+    "@mozhi/core": "0.1.1"
   },
   "peerDependencies": {
     "react": "^18.2.0 || ^19.0.0",

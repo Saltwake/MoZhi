@@ -1,7 +1,7 @@
 {
   "name": "@mozhi/core",
   "description": "墨知笔记数据、双链、搜索、图谱、存储与导出规划",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "license": "MIT",
   "files": [

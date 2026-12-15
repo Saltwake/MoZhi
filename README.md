@@ -22,7 +22,7 @@ npm run dev
 运行 `npm run pack:local`，然后把 `artifacts` 下的两个 .tgz 复制到已有 React 项目。进入那个项目，在两个文件所在目录安装。
 
 ```sh
-npm install ./mozhi-core-0.1.0.tgz ./mozhi-react-0.1.0.tgz
+npm install ./mozhi-core-0.1.1.tgz ./mozhi-react-0.1.1.tgz
 ```
 
 ```tsx

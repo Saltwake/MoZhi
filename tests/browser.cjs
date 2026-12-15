@@ -11,6 +11,42 @@ const scene = {
 };
 const file = (name, data) => ({ name, mimeType:"application/json", buffer:Buffer.from(JSON.stringify(data)) });
 
+async function checkPen(page, root) {
+  const pen = button(root, "画笔 (P)");
+  const pointer = button(root, "选择 / 移动 (V)");
+  await pen.click();
+  const canvas = root.locator("canvas:visible");
+  await canvas.scrollIntoViewIfNeeded();
+  const box = await canvas.boundingBox();
+  const draw = async (offset) => {
+    const x = box.x + box.width * 0.3;
+    const y = box.y + box.height * offset;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 90, y + 24, { steps: 6 });
+    await page.mouse.up();
+  };
+  await draw(0.3);
+  await root.getByText(/^1 个对象/).waitFor();
+  assert.equal(await pen.getAttribute("aria-pressed"), "true", "画完第一笔应保持画笔工具");
+  await draw(0.5);
+  await root.getByText(/^2 个对象/).waitFor();
+  await button(root, "撤销").click();
+  await root.getByText(/^1 个对象/).waitFor();
+  await button(root, "重做").click();
+  await root.getByText(/^2 个对象/).waitFor();
+  assert.equal(await pen.getAttribute("aria-pressed"), "true");
+  await page.keyboard.press("v");
+  assert.equal(await pointer.getAttribute("aria-pressed"), "true");
+  await button(root, "矩形").click();
+  await draw(0.7);
+  await root.getByText(/^3 个对象/).waitFor();
+  assert.equal(await pointer.getAttribute("aria-pressed"), "true");
+  await button(root, "清空画布").click();
+  await root.getByText(/^0 个对象/).waitFor();
+  console.log("OK continuous pen, per-stroke undo/redo, manual tool switch and one-shot rectangle");
+}
+
 async function run() {
   const browser = await chromium.launch({ executablePath: process.env.MOZHI_BROWSER || undefined });
   const p = await browser.newPage({ viewport: { width: 1360, height: 820 }, acceptDownloads: true });
@@ -72,6 +108,7 @@ async function run() {
     await button(p,"关闭 AI 助手").click();
     console.log("OK model management");
     await button(p,"画图").click();
+    await checkPen(p, p);
     const open = button(p,"打开");
     const png = button(p,"导出 PNG");
     assert.ok((await open.boundingBox()).y < (await png.boundingBox()).y);
@@ -150,6 +187,7 @@ async function run() {
     await p.evaluate(()=>document.querySelectorAll("mozhi-notebook")[1].remove());
     await button(first,"画图").click();
     await button(first,"打开").waitFor();
+    await checkPen(p, first);
     await p.evaluate(async () => {
       const { mountMozhi } = await import("/packages/react/dist/embed.js");
       const { createMemoryStorage } = await import("/packages/core/dist/index.js");
