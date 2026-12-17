@@ -85,6 +85,8 @@ type Gesture =
   | { mode: "create-box"; id: string; start: Point }
   | { mode: "create-line"; id: string; start: Point }
   | { mode: "pen"; id: string }
+  | { mode: "erase-partial"; last: Point; changed: boolean }
+  | { mode: "erase-whole"; changed: boolean }
   | null;
 
 type Bounds = { x: number; y: number; w: number; h: number };
@@ -103,7 +105,7 @@ const TOOLS: { tool: Tool; label: string; Icon: typeof SquareIcon; key: string }
   { tool: "arrow", label: "箭头 (A)", Icon: ArrowRightIcon, key: "a" },
   { tool: "line", label: "直线 (L)", Icon: MinusIcon, key: "l" },
   { tool: "pen", label: "画笔 (P)", Icon: PenLineIcon, key: "p" },
-  { tool: "erase", label: "删除 (E)", Icon: EraserIcon, key: "e" },
+  { tool: "erase", label: "橡皮擦 (E)", Icon: EraserIcon, key: "e" },
 ];
 const RAIL_TOOLS: Tool[] = ["select", "pen", "erase"];
 const LIB_ITEMS: { type: ShapeType; label: string }[] = [
@@ -132,6 +134,47 @@ const LIB_ITEMS: { type: ShapeType; label: string }[] = [
 
 const GRID = 20;
 const SNAP = 10;
+const ERASER_RADIUS_PX: Record<"sm" | "md" | "lg", number> = { sm: 8, md: 14, lg: 22 };
+
+function sampleSegment(a: Point, b: Point, step: number): Point[] {
+  const dist = Math.hypot(b.x - a.x, b.y - a.y);
+  const n = Math.max(1, Math.ceil(dist / Math.max(0.5, step)));
+  const out: Point[] = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+  }
+  return out;
+}
+
+/** Split a pen stroke by erasing points that fall inside the eraser samples. */
+function erasePenBySamples(shape: Shape, samples: Point[], radius: number): Shape[] {
+  const pts = shape.points ?? [];
+  if (pts.length === 0) return [];
+  const pad = (shape.strokeWidth ?? 2) / 2;
+  const hitR = radius + pad;
+  const keep = pts.map((p) => !samples.some((s) => Math.hypot(p.x - s.x, p.y - s.y) <= hitR));
+  const frags: Shape[] = [];
+  let buf: Point[] = [];
+  const flush = () => {
+    if (buf.length >= 2) {
+      frags.push({
+        ...shape,
+        id: shapeId(),
+        x: buf[0].x,
+        y: buf[0].y,
+        points: buf.map((p) => ({ ...p })),
+      });
+    }
+    buf = [];
+  };
+  for (let i = 0; i < pts.length; i++) {
+    if (keep[i]) buf.push(pts[i]);
+    else flush();
+  }
+  flush();
+  return frags;
+}
 
 function normRot(d: number): number {
   return ((((d + 180) % 360) + 360) % 360) - 180;
@@ -279,6 +322,7 @@ export function DrawingBoard() {
   const viewRef = useRef({ scale: 1, ox: 0, oy: 0 });
   const sizeRef = useRef({ w: 800, h: 600, dpr: 1 });
   const selectedRef = useRef<string | null>(null);
+  const toolRef = useRef<Tool>("select");
   const gridRef = useRef(true);
   const rafRef = useRef(0);
   const sceneAttIdRef = useRef<string | null>(null);
@@ -286,6 +330,11 @@ export function DrawingBoard() {
   const [scene, setScene] = useState<Scene>(emptyScene());
   const [tool, setTool] = useState<Tool>("select");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [eraserMode, setEraserMode] = useState<"partial" | "whole">("partial");
+  const [eraserSize, setEraserSize] = useState<"sm" | "md" | "lg">("md");
+  const eraserHoverRef = useRef<Point | null>(null);
+  const eraserModeRef = useRef<"partial" | "whole">("partial");
+  const eraserSizeRef = useRef<"sm" | "md" | "lg">("md");
   const [stroke, setStroke] = useState("#23262e");
   const [fill, setFill] = useState(TRANSPARENT);
   const [strokeWidth, setStrokeWidth] = useState(2.5);
@@ -306,7 +355,10 @@ export function DrawingBoard() {
   const futureRef = useRef<Scene[]>([]);
 
   selectedRef.current = selectedId;
+  toolRef.current = tool;
   gridRef.current = grid;
+  eraserModeRef.current = eraserMode;
+  eraserSizeRef.current = eraserSize;
 
   const render = useCallback(() => {
     const canvas = canvasRef.current;
@@ -426,15 +478,13 @@ export function DrawingBoard() {
       ctx.rotate(((sel.rot ?? 0) * Math.PI) / 180);
       ctx.translate(-c.x, -c.y);
       const pad = 2 * u;
-      ctx.strokeStyle = "#bf3b2b";
+      // No dashed selection rectangle (scheme A); keep clear resize / rotate handles.
+      ctx.strokeStyle = "#5b7db1";
       ctx.lineWidth = 1.5 * u;
-      ctx.setLineDash([6 * u, 4 * u]);
-      ctx.strokeRect(b.x - pad, b.y - pad, b.w + pad * 2, b.h + pad * 2);
-      ctx.setLineDash([]);
       const hs = 8 * u;
       const handle = (x: number, y: number) => {
         ctx.fillStyle = "#ffffff";
-        ctx.strokeStyle = "#bf3b2b";
+        ctx.strokeStyle = "#5b7db1";
         ctx.lineWidth = 1.5 * u;
         ctx.fillRect(x - hs / 2, y - hs / 2, hs, hs);
         ctx.strokeRect(x - hs / 2, y - hs / 2, hs, hs);
@@ -460,6 +510,21 @@ export function DrawingBoard() {
       ctx.fill();
       ctx.stroke();
       ctx.restore();
+    }
+
+    const eh = eraserHoverRef.current;
+    if (toolRef.current === "erase" && eraserModeRef.current === "partial" && eh) {
+      const eu = 1 / view.scale;
+      const er = ERASER_RADIUS_PX[eraserSizeRef.current] / view.scale;
+      ctx.beginPath();
+      ctx.arc(eh.x, eh.y, er, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(35, 38, 46, 0.06)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(35, 38, 46, 0.45)";
+      ctx.lineWidth = 1.25 * eu;
+      ctx.setLineDash([4 * eu, 3 * eu]);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
     ctx.restore();
     if (editRef.current) {
@@ -934,17 +999,48 @@ export function DrawingBoard() {
     }
 
     if (tool === "erase") {
-      const hit = [...shapes].reverse().find((s) => !s.locked && hitTest(s, p, 6 / viewRef.current.scale));
-      if (hit) {
-        commit({ ...sceneRef.current, shapes: shapes.filter((s) => s.id !== hit.id) });
-        if (selectedRef.current === hit.id) setSelectedId(null);
+      eraserHoverRef.current = p;
+      const radius = ERASER_RADIUS_PX[eraserSizeRef.current] / viewRef.current.scale;
+      if (eraserModeRef.current === "partial") {
+        gestureRef.current = { mode: "erase-partial", last: p, changed: false };
+        const samples = sampleSegment(p, p, radius);
+        const nextShapes: Shape[] = [];
+        let changed = false;
+        for (const s of shapes) {
+          if (s.locked || s.type !== "pen") { nextShapes.push(s); continue; }
+          const frags = erasePenBySamples(s, samples, radius);
+          if (frags.length === 1 && (frags[0].points?.length ?? 0) === (s.points?.length ?? 0)) {
+            nextShapes.push(s);
+          } else {
+            changed = true;
+            nextShapes.push(...frags);
+            if (selectedRef.current === s.id) setSelectedId(null);
+          }
+        }
+        if (changed) {
+          sceneRef.current = { ...sceneRef.current, shapes: nextShapes };
+          (gestureRef.current as { mode: "erase-partial"; last: Point; changed: boolean }).changed = true;
+          setScene(cloneScene(sceneRef.current));
+        }
+        scheduleRender();
+        return;
       }
+      // whole-delete mode
+      gestureRef.current = { mode: "erase-whole", changed: false };
+      const hit = [...shapes].reverse().find((s) => !s.locked && hitTest(s, p, radius));
+      if (hit) {
+        sceneRef.current = { ...sceneRef.current, shapes: shapes.filter((s) => s.id !== hit.id) };
+        if (selectedRef.current === hit.id) setSelectedId(null);
+        (gestureRef.current as { mode: "erase-whole"; changed: boolean }).changed = true;
+        setScene(cloneScene(sceneRef.current));
+      }
+      scheduleRender();
       return;
     }
 
     const shape = newShape(tool, sp);
     sceneRef.current = { ...sceneRef.current, shapes: [...shapes, shape] };
-    setSelectedId(shape.id);
+    // Scheme A: do not auto-select newly created shapes (no selection chrome after draw).
     if (tool === "pen") gestureRef.current = { mode: "pen", id: shape.id };
     else if (isLineType(tool)) gestureRef.current = { mode: "create-line", id: shape.id, start: sp };
     else gestureRef.current = { mode: "create-box", id: shape.id, start: sp };
@@ -958,6 +1054,12 @@ export function DrawingBoard() {
 
     if (!g) {
       const canvas = canvasRef.current;
+      if (tool === "erase") {
+        eraserHoverRef.current = p;
+        scheduleRender();
+        if (canvas) canvas.style.cursor = "none";
+        return;
+      }
       if (canvas && tool === "select") {
         let cur = "default";
         const sel = shapes.find((s) => s.id === selectedRef.current);
@@ -968,6 +1070,47 @@ export function DrawingBoard() {
         }
         if (cur === "default" && [...shapes].reverse().some((s) => !s.locked && hitTest(s, p, 6 / viewRef.current.scale))) cur = "move";
         canvas.style.cursor = cur;
+      }
+      return;
+    }
+
+    if (g.mode === "erase-partial") {
+      eraserHoverRef.current = p;
+      const radius = ERASER_RADIUS_PX[eraserSizeRef.current] / viewRef.current.scale;
+      const samples = sampleSegment(g.last, p, Math.max(0.5, radius / 2));
+      const nextShapes: Shape[] = [];
+      let changed = g.changed;
+      for (const s of shapes) {
+        if (s.locked || s.type !== "pen") { nextShapes.push(s); continue; }
+        const frags = erasePenBySamples(s, samples, radius);
+        if (frags.length === 1 && (frags[0].points?.length ?? 0) === (s.points?.length ?? 0)) {
+          nextShapes.push(s);
+        } else {
+          changed = true;
+          nextShapes.push(...frags);
+          if (selectedRef.current === s.id) setSelectedId(null);
+        }
+      }
+      g.last = p;
+      g.changed = changed;
+      if (changed) {
+        sceneRef.current = { ...sceneRef.current, shapes: nextShapes };
+      }
+      scheduleRender();
+      return;
+    }
+
+    if (g.mode === "erase-whole") {
+      eraserHoverRef.current = p;
+      const radius = ERASER_RADIUS_PX[eraserSizeRef.current] / viewRef.current.scale;
+      const hit = [...shapes].reverse().find((s) => !s.locked && hitTest(s, p, radius));
+      if (hit) {
+        sceneRef.current = { ...sceneRef.current, shapes: shapes.filter((s) => s.id !== hit.id) };
+        if (selectedRef.current === hit.id) setSelectedId(null);
+        g.changed = true;
+        scheduleRender();
+      } else {
+        scheduleRender();
       }
       return;
     }
@@ -1121,6 +1264,15 @@ export function DrawingBoard() {
       scheduleRender();
       return;
     }
+    if (g.mode === "erase-partial" || g.mode === "erase-whole") {
+      if (g.changed && serializeScene(startSceneRef.current) !== serializeScene(sceneRef.current)) {
+        pushHistory(startSceneRef.current);
+      } else {
+        setScene(cloneScene(sceneRef.current));
+        scheduleRender();
+      }
+      return;
+    }
     if (g.mode === "create-box") {
       sceneRef.current = {
         ...sceneRef.current,
@@ -1134,7 +1286,6 @@ export function DrawingBoard() {
         const b = shapeBounds(s);
         if (b.w < 3 && b.h < 3) {
           sceneRef.current = { ...sceneRef.current, shapes: sceneRef.current.shapes.filter((x) => x.id !== g.id) };
-          setSelectedId(null);
         }
       }
     }
@@ -1142,7 +1293,6 @@ export function DrawingBoard() {
       const s = sceneRef.current.shapes.find((x) => x.id === g.id);
       if (s && (s.points?.length ?? 0) < 2) {
         sceneRef.current = { ...sceneRef.current, shapes: sceneRef.current.shapes.filter((x) => x.id !== g.id) };
-        setSelectedId(null);
       }
     }
     if (serializeScene(startSceneRef.current) !== serializeScene(sceneRef.current)) {
@@ -1150,6 +1300,10 @@ export function DrawingBoard() {
     } else {
       setScene(cloneScene(sceneRef.current));
       scheduleRender();
+    }
+    // Scheme A: clear selection after creating/drawing so no selection chrome remains.
+    if (g.mode === "pen" || g.mode === "create-box" || g.mode === "create-line") {
+      setSelectedId(null);
     }
     if (g.mode === "create-box" || g.mode === "create-line") setTool("select");
     // A plain click (no drag) on a shape starts typing right inside it.
@@ -1380,7 +1534,7 @@ export function DrawingBoard() {
 
   if (!open) return null;
 
-  const cursor = tool === "select" ? "default" : tool === "erase" ? "not-allowed" : "crosshair";
+  const cursor = tool === "select" ? "default" : tool === "erase" ? (eraserMode === "partial" ? "none" : "pointer") : "crosshair";
 
   return (
     <div className="fixed inset-y-0 left-11 right-0 z-50 flex flex-col bg-background paper-grain md:left-(--side-left) md:right-(--ai-w)">
@@ -1424,6 +1578,68 @@ export function DrawingBoard() {
             <button title="重做 (Ctrl+Shift+Z)" aria-label="重做" onClick={redo} disabled={!futureRef.current.length} className="flex size-9 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-30"><Redo2Icon className="size-4" /></button>
             <button title="清空画布" aria-label="清空画布" onClick={clearAll} className="flex size-9 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent"><Trash2Icon className="size-4" /></button>
           </div>
+          {tool === "erase" && (
+            <div className="space-y-2 border-t border-border p-2">
+              <div className="text-center text-[10px] font-semibold tracking-widest text-muted-foreground">橡皮擦</div>
+              <div className="flex flex-col gap-1">
+                <button
+                  type="button"
+                  aria-label="局部擦除"
+                  aria-pressed={eraserMode === "partial"}
+                  onClick={() => setEraserMode("partial")}
+                  className={cn(
+                    "rounded-md px-2 py-1.5 text-left text-[11px] leading-snug transition-colors",
+                    eraserMode === "partial" ? "bg-primary text-primary-foreground" : "bg-accent/60 text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  局部擦除
+                  <span className="mt-0.5 block text-[10px] opacity-80">只擦掉画笔经过的部分</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="整条删除"
+                  aria-pressed={eraserMode === "whole"}
+                  onClick={() => setEraserMode("whole")}
+                  className={cn(
+                    "rounded-md px-2 py-1.5 text-left text-[11px] leading-snug transition-colors",
+                    eraserMode === "whole" ? "bg-primary text-primary-foreground" : "bg-accent/60 text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  整条删除
+                  <span className="mt-0.5 block text-[10px] opacity-80">点击或划过整条图形</span>
+                </button>
+              </div>
+              {eraserMode === "partial" && (
+                <div>
+                  <div className="mb-1 text-[10px] text-muted-foreground">擦除半径</div>
+                  <div className="flex gap-1">
+                    {([
+                      ["sm", "小"],
+                      ["md", "中"],
+                      ["lg", "大"],
+                    ] as const).map(([size, label]) => (
+                      <button
+                        key={size}
+                        type="button"
+                        aria-label={"擦除半径" + label}
+                        aria-pressed={eraserSize === size}
+                        onClick={() => setEraserSize(size)}
+                        className={cn(
+                          "flex-1 rounded-md py-1 text-[11px] transition-colors",
+                          eraserSize === size ? "bg-secondary text-secondary-foreground" : "text-muted-foreground hover:bg-accent",
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {eraserMode === "partial" && (
+                <p className="text-[10px] leading-relaxed text-muted-foreground">几何图形请用「整条删除」。局部擦除只作用于画笔笔迹。</p>
+              )}
+            </div>
+          )}
           <div className="min-h-0 flex-1 overflow-x-auto border-t border-border p-2 pr-12 scrollbar-none sm:overflow-x-visible sm:overflow-y-auto sm:p-2 sm:pr-2 sm:scrollbar-thin">
             <div className="mb-1.5 hidden text-center text-[10px] font-semibold tracking-widest text-muted-foreground sm:block">图形库</div>
             <div className="flex gap-1 sm:grid sm:grid-cols-2">
