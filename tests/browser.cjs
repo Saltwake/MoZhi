@@ -42,6 +42,105 @@ async function checkPen(page, root) {
   await draw(0.7);
   await root.getByText(/^3 个对象/).waitFor();
   assert.equal(await pointer.getAttribute("aria-pressed"), "true");
+  await pen.click();
+  // Start off-grid and draw through the rectangle's top and bottom edges.
+  const x = Math.round(box.x + box.width * 0.3) + 40;
+  const y = Math.round(box.y + box.height / 2) + 36;
+  const rectangleEdges = () => canvas.evaluate(async (el, x) => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const top = Math.floor(el.height * 0.6);
+    const column = el.getContext("2d").getImageData(x, top, 1, el.height - top).data;
+    const edges = [];
+    for (let i = 4; i < column.length; i += 4) {
+      if (column[i] < 100 && column[i - 4] >= 100) edges.push(top + i / 4);
+    }
+    return edges;
+  }, x - box.x + 20);
+  const before = await rectangleEdges();
+  assert.equal(before.length, 2);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, box.y + box.height * 0.8, { steps: 10 });
+  const checkStroke = async () => {
+    const pixels = await canvas.evaluate(async (el, { x, y }) => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const ctx = el.getContext("2d");
+      const start = ctx.getImageData(x - 1, y - 1, 3, 3).data;
+      const region = ctx.getImageData(x - 60, y - 12, 130, el.height - y).data;
+      return {
+        ink: start.some((v, i) => i % 4 === 0 && v < 100),
+        handles: region.some((v, i) => i % 4 === 0 && v > region[i + 1] + 80),
+      };
+    }, { x: x - box.x, y: y - box.y });
+    assert.deepEqual(pixels, { ink: true, handles: false }, "画笔应从实际落点起笔，绘制时不显示红色选框");
+  };
+  await checkStroke();
+  await page.mouse.up();
+  await root.getByText(/^4 个对象/).waitFor();
+  await checkStroke();
+  assert.deepEqual(await rectangleEdges(), before, "画笔穿过矩形时应保持原有边框位置");
+  const eraser = button(root, "橡皮擦");
+  const rail = root.getByRole("group", { name: "工具栏清除模式" });
+  assert.equal(await rail.count(), 0);
+  assert.equal(await eraser.getAttribute("title"), "橡皮擦");
+  await page.keyboard.press("e");
+  assert.equal(await eraser.getAttribute("aria-pressed"), "true");
+  const modes = root.getByRole("group", { name: "设置清除模式" });
+  assert.equal(await button(rail, "局部清除").getAttribute("aria-pressed"), "true");
+  const cutY = Math.round(box.y + box.height * 0.63);
+  const sampleInk = () => canvas.evaluate(async (el, { x, y }) => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const ctx = el.getContext("2d");
+    return [-18, 0, 18].map(dy => ctx.getImageData(x - 1, y + dy, 3, 1).data.some((v, i) => i % 4 === 0 && v < 100));
+  }, { x: x - box.x, y: cutY - box.y });
+  await page.mouse.move(x - 30, cutY);
+  await page.mouse.down();
+  await page.mouse.move(x + 30, cutY);
+  await page.mouse.up();
+  await root.getByText(/^5 个对象/).waitFor();
+  assert.deepEqual(await sampleInk(), [true, false, true], "快速擦过时只应擦掉中段");
+  await button(root, "撤销").click();
+  await root.getByText(/^4 个对象/).waitFor();
+  assert.deepEqual(await sampleInk(), [true, true, true]);
+  const settings = root.getByTitle("样式设置", { exact: true });
+  await settings.click();
+  const size = root.getByRole("group", { name: "橡皮擦粗细" }).getByRole("slider");
+  assert.equal(await size.getAttribute("aria-valuenow"), "20");
+  await size.press("End");
+  assert.equal(await size.getAttribute("aria-valuenow"), "60");
+  await root.getByText("2.5px", { exact: true }).waitFor();
+  await settings.click();
+  await page.mouse.click(x, cutY);
+  await root.getByText(/^5 个对象/).waitFor();
+  assert.deepEqual(await sampleInk(), [false, false, false], "调大橡皮擦后应扩大擦除范围");
+  await button(root, "撤销").click();
+  await settings.click();
+  await size.press("Home");
+  assert.equal(await size.getAttribute("aria-valuenow"), "4");
+  await settings.click();
+  await page.mouse.click(x + 24, box.y + (before[0] + before[1]) / 2);
+  await root.getByText(/^3 个对象/).waitFor();
+  assert.deepEqual(await rectangleEdges(), [], "单击矩形应删除整个形状");
+  await button(rail, "全局清除").click();
+  await pointer.click();
+  assert.equal(await rail.count(), 0);
+  await eraser.click();
+  assert.equal(await button(rail, "全局清除").getAttribute("aria-pressed"), "true");
+  await settings.click();
+  assert.equal(await button(modes, "全局清除").getAttribute("aria-pressed"), "true");
+  assert.equal(await size.count(), 0);
+  await settings.click();
+  await page.mouse.click(x, cutY);
+  await root.getByText(/^2 个对象/).waitFor();
+  assert.deepEqual(await sampleInk(), [false, false, false], "全局清除应删除命中的整笔");
+  await button(root, "撤销").click();
+  await root.getByText(/^3 个对象/).waitFor();
+  assert.deepEqual(await sampleInk(), [true, true, true]);
+  await settings.click();
+  await button(modes, "局部清除").click();
+  assert.equal(await button(rail, "局部清除").getAttribute("aria-pressed"), "true");
+  assert.equal(await size.getAttribute("aria-valuenow"), "4");
+  await settings.click();
   await button(root, "清空画布").click();
   await root.getByText(/^0 个对象/).waitFor();
   console.log("OK continuous pen, per-stroke undo/redo, manual tool switch and one-shot rectangle");

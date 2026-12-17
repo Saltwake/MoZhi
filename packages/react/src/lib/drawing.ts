@@ -450,6 +450,82 @@ export function hitTest(s: Shape, p: Point, tol: number): boolean {
   return p.x >= b.x - tol && p.x <= b.x + b.w + tol && p.y >= b.y - tol && p.y <= b.y + b.h + tol;
 }
 
+/** Clip each ink segment against the round eraser swept from start to end. */
+export function erasePen(s: Shape, start: Point, end: Point, radius: number): Shape[] {
+  if (s.type !== "pen" || s.locked || !s.points?.length) return [s];
+  const r = radius + s.strokeWidth / 2;
+  const center = s.rot ? shapeCenter(s) : null;
+  const points = center ? s.points.map(p => rotatePoint(p, center, s.rot!)) : s.points;
+  const dx = end.x - start.x, dy = end.y - start.y;
+  const length = Math.hypot(dx, dy);
+  const ux = length ? dx / length : 1, uy = length ? dy / length : 0;
+  const minX = Math.min(start.x, end.x) - r, maxX = Math.max(start.x, end.x) + r;
+  const minY = Math.min(start.y, end.y) - r, maxY = Math.max(start.y, end.y) + r;
+  const pieces: Point[][] = [];
+  let piece = [points[0]];
+  let changed = false;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    if (Math.max(a.x, b.x) < minX || Math.min(a.x, b.x) > maxX ||
+        Math.max(a.y, b.y) < minY || Math.min(a.y, b.y) > maxY) {
+      piece.push(b);
+      continue;
+    }
+    const vx = b.x - a.x, vy = b.y - a.y;
+    const len2 = vx * vx + vy * vy;
+    if (!len2) continue;
+    // The swept area is convex. Combine the intervals for both end caps
+    // and the rectangle between them in segment coordinates (0..1).
+    let lo = 1, hi = 0;
+    const include = (left: number, right: number) => {
+      if (right <= left || right <= 0 || left >= 1) return;
+      lo = Math.min(lo, Math.max(0, left));
+      hi = Math.max(hi, Math.min(1, right));
+    };
+    const cap = (c: Point) => {
+      const x = c.x - a.x, y = c.y - a.y;
+      const d = r * r * len2 - (x * vy - y * vx) ** 2;
+      if (d <= 0) return;
+      const t = (x * vx + y * vy) / len2;
+      const half = Math.sqrt(d) / len2;
+      include(t - half, t + half);
+    };
+    cap(start);
+    if (length) {
+      cap(end);
+      let left = 0, right = 1;
+      const clip = (origin: number, delta: number, min: number, max: number) => {
+        if (!delta) {
+          if (origin < min || origin > max) right = -1;
+          return;
+        }
+        const t1 = (min - origin) / delta, t2 = (max - origin) / delta;
+        left = Math.max(left, Math.min(t1, t2));
+        right = Math.min(right, Math.max(t1, t2));
+      };
+      const x = a.x - start.x, y = a.y - start.y;
+      clip(x * ux + y * uy, vx * ux + vy * uy, 0, length);
+      clip(y * ux - x * uy, vy * ux - vx * uy, -r, r);
+      include(left, right);
+    }
+    if (hi - lo < 1e-9) {
+      piece.push(b);
+      continue;
+    }
+    changed = true;
+    const at = (t: number) => ({ x: a.x + t * vx, y: a.y + t * vy });
+    if (lo > 0) piece.push(at(lo));
+    if (piece.length > 1) pieces.push(piece);
+    piece = hi < 1 ? [at(hi), b] : [b];
+  }
+  if (!changed) return [s];
+  if (piece.length > 1) pieces.push(piece);
+  return pieces.map((points, i) => ({
+    ...s, id: i ? shapeId() : s.id, text: i ? undefined : s.text,
+    x: points[0].x, y: points[0].y, points, rot: 0,
+  }));
+}
+
 function distToSegment(p: Point, a: Point, b: Point): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;

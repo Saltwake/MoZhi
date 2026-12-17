@@ -48,6 +48,7 @@ import {
   cloneScene,
   drawScene,
   emptyScene,
+  erasePen,
   hitTest,
   isAspectLocked,
   isBoxType,
@@ -85,6 +86,7 @@ type Gesture =
   | { mode: "create-box"; id: string; start: Point }
   | { mode: "create-line"; id: string; start: Point }
   | { mode: "pen"; id: string }
+  | { mode: "erase"; start: Point; last: Point; target?: string }
   | null;
 
 type Bounds = { x: number; y: number; w: number; h: number };
@@ -103,7 +105,7 @@ const TOOLS: { tool: Tool; label: string; Icon: typeof SquareIcon; key: string }
   { tool: "arrow", label: "箭头 (A)", Icon: ArrowRightIcon, key: "a" },
   { tool: "line", label: "直线 (L)", Icon: MinusIcon, key: "l" },
   { tool: "pen", label: "画笔 (P)", Icon: PenLineIcon, key: "p" },
-  { tool: "erase", label: "删除 (E)", Icon: EraserIcon, key: "e" },
+  { tool: "erase", label: "橡皮擦", Icon: EraserIcon, key: "e" },
 ];
 const RAIL_TOOLS: Tool[] = ["select", "pen", "erase"];
 const LIB_ITEMS: { type: ShapeType; label: string }[] = [
@@ -132,6 +134,12 @@ const LIB_ITEMS: { type: ShapeType; label: string }[] = [
 
 const GRID = 20;
 const SNAP = 10;
+function eraserCursor(diameter: number) {
+  const size = diameter + 4;
+  const center = size / 2;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><circle cx="${center}" cy="${center}" r="${diameter / 2}" fill="white" fill-opacity=".35" stroke="#555"/></svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${center} ${center}, crosshair`;
+}
 
 function normRot(d: number): number {
   return ((((d + 180) % 360) + 360) % 360) - 180;
@@ -286,9 +294,14 @@ export function DrawingBoard() {
   const [scene, setScene] = useState<Scene>(emptyScene());
   const [tool, setTool] = useState<Tool>("select");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  useEffect(() => {
+    if (tool === "pen" || tool === "erase") setSelectedId(null);
+  }, [tool]);
   const [stroke, setStroke] = useState("#23262e");
   const [fill, setFill] = useState(TRANSPARENT);
   const [strokeWidth, setStrokeWidth] = useState(2.5);
+  const [eraserSize, setEraserSize] = useState(20);
+  const [eraseMode, setEraseMode] = useState<"local" | "whole">("local");
   const [fontSize, setFontSize] = useState(22);
   const [rot, setRot] = useState(0);
   const [grid, setGrid] = useState(true);
@@ -788,7 +801,7 @@ export function DrawingBoard() {
       return { ...base, type, x: p.x, y: p.y, x2: p.x, y2: p.y, fill: TRANSPARENT };
     }
     if (type === "pen") {
-      return { ...base, type, x: p.x, y: p.y, points: [p], fill: TRANSPARENT };
+      return { ...base, type, x: p.x, y: p.y, points: [p], rot: 0, fill: TRANSPARENT };
     }
     return { ...base, type: "text", x: p.x, y: p.y, text: "", fill: TRANSPARENT };
   }
@@ -891,13 +904,25 @@ export function DrawingBoard() {
     setTool("select");
   }
 
+  function eraseTo(g: Extract<Gesture, { mode: "erase" }>, p: Point) {
+    const scale = viewRef.current.scale;
+    const scene = sceneRef.current;
+    const shapes = scene.shapes.flatMap(s => erasePen(s, g.last, p, eraserSize / 2 / scale));
+    // Only a click on a shape deletes it. A drag can pass through shapes safely.
+    if (Math.hypot(p.x - g.start.x, p.y - g.start.y) > 3 / scale) g.target = undefined;
+    g.last = p;
+    if (shapes.length === scene.shapes.length && shapes.every((s, i) => s === scene.shapes[i])) return;
+    g.target = undefined;
+    sceneRef.current = { ...scene, shapes };
+    scheduleRender();
+  }
+
   function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
     if (e.button !== 0) return;
     if (editRef.current) commitEditor();
     setMenu(null);
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
     const p = toWorld(e.clientX, e.clientY);
-    const sp = { x: snapVal(p.x), y: snapVal(p.y) };
     startSceneRef.current = cloneScene(sceneRef.current);
     const shapes = sceneRef.current.shapes;
 
@@ -934,17 +959,22 @@ export function DrawingBoard() {
     }
 
     if (tool === "erase") {
-      const hit = [...shapes].reverse().find((s) => !s.locked && hitTest(s, p, 6 / viewRef.current.scale));
-      if (hit) {
-        commit({ ...sceneRef.current, shapes: shapes.filter((s) => s.id !== hit.id) });
-        if (selectedRef.current === hit.id) setSelectedId(null);
+      const hit = [...shapes].reverse().find(s =>
+        !s.locked && (eraseMode === "whole" || s.type !== "pen") && hitTest(s, p, 6 / viewRef.current.scale)
+      );
+      if (eraseMode === "whole") {
+        if (hit) commit({ ...sceneRef.current, shapes: shapes.filter(s => s !== hit) });
+        return;
       }
+      gestureRef.current = { mode: "erase", start: p, last: p, target: hit?.id };
+      eraseTo(gestureRef.current, p);
       return;
     }
 
+    const sp = tool === "pen" ? p : { x: snapVal(p.x), y: snapVal(p.y) };
     const shape = newShape(tool, sp);
     sceneRef.current = { ...sceneRef.current, shapes: [...shapes, shape] };
-    setSelectedId(shape.id);
+    setSelectedId(tool === "pen" ? null : shape.id);
     if (tool === "pen") gestureRef.current = { mode: "pen", id: shape.id };
     else if (isLineType(tool)) gestureRef.current = { mode: "create-line", id: shape.id, start: sp };
     else gestureRef.current = { mode: "create-box", id: shape.id, start: sp };
@@ -972,6 +1002,10 @@ export function DrawingBoard() {
       return;
     }
 
+    if (g.mode === "erase") {
+      eraseTo(g, p);
+      return;
+    }
     if (g.mode === "pan") {
       viewRef.current = {
         ...viewRef.current,
@@ -983,6 +1017,12 @@ export function DrawingBoard() {
     }
     const idx = shapes.findIndex((s) => "id" in g && s.id === (g as { id: string }).id);
     if (idx < 0) return;
+    if (g.mode === "pen") {
+      // The in-progress stroke belongs only to sceneRef until pointerup.
+      shapes[idx].points?.push(p);
+      scheduleRender();
+      return;
+    }
     const s = { ...shapes[idx] };
     const snapOn = snap && !e.altKey;
     const thr = 6 / viewRef.current.scale;
@@ -1104,8 +1144,6 @@ export function DrawingBoard() {
       }
       s.x2 = px;
       s.y2 = py;
-    } else if (g.mode === "pen") {
-      s.points = [...(s.points ?? []), p];
     }
     const nextShapes = shapes.slice();
     nextShapes[idx] = s;
@@ -1113,13 +1151,20 @@ export function DrawingBoard() {
     scheduleRender();
   }
 
-  function onPointerUp() {
+  function onPointerUp(e: React.PointerEvent<HTMLCanvasElement>) {
     const g = gestureRef.current;
     gestureRef.current = null;
     guidesRef.current = EMPTY_GUIDE;
     if (!g || g.mode === "pan") {
       scheduleRender();
       return;
+    }
+    if (g.mode === "erase" && e.type === "pointerup") {
+      eraseTo(g, toWorld(e.clientX, e.clientY));
+      if (g.target) {
+        const scene = sceneRef.current;
+        sceneRef.current = { ...scene, shapes: scene.shapes.filter(s => s.id !== g.target) };
+      }
     }
     if (g.mode === "create-box") {
       sceneRef.current = {
@@ -1380,7 +1425,21 @@ export function DrawingBoard() {
 
   if (!open) return null;
 
-  const cursor = tool === "select" ? "default" : tool === "erase" ? "not-allowed" : "crosshair";
+  const cursor = tool === "select" ? "default" : tool === "erase" && eraseMode === "local" ? eraserCursor(eraserSize) : "crosshair";
+  const eraseModes = (["local", "whole"] as const).map(mode => (
+    <button
+      key={mode}
+      type="button"
+      aria-pressed={eraseMode === mode}
+      onClick={() => { setEraseMode(mode); setTool("erase"); }}
+      className={cn(
+        "flex-1 whitespace-nowrap rounded px-2 py-1.5 text-xs transition-colors",
+        eraseMode === mode ? "bg-background font-medium text-primary shadow-sm" : "text-muted-foreground hover:text-foreground",
+      )}
+    >
+      {mode === "local" ? "局部清除" : "全局清除"}
+    </button>
+  ));
 
   return (
     <div className="fixed inset-y-0 left-11 right-0 z-50 flex flex-col bg-background paper-grain md:left-(--side-left) md:right-(--ai-w)">
@@ -1409,6 +1468,7 @@ export function DrawingBoard() {
                 key={t}
                 title={label}
                 aria-label={label}
+                aria-keyshortcuts={t === "erase" ? "E" : undefined}
                 aria-pressed={tool === t}
                 onClick={() => setTool(t)}
                 className={cn(
@@ -1419,6 +1479,11 @@ export function DrawingBoard() {
                 <Icon className="size-4" />
               </button>
             ))}
+            {tool === "erase" && (
+              <div role="group" aria-label="工具栏清除模式" className="flex shrink-0 gap-0.5 rounded-md bg-muted p-0.5 sm:w-full sm:flex-col">
+                {eraseModes}
+              </div>
+            )}
             <span className="mx-1 hidden h-px w-auto bg-border sm:my-1 sm:block sm:w-full" />
             <button title="撤销 (Ctrl+Z)" aria-label="撤销" onClick={undo} disabled={!pastRef.current.length} className="flex size-9 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-30"><Undo2Icon className="size-4" /></button>
             <button title="重做 (Ctrl+Shift+Z)" aria-label="重做" onClick={redo} disabled={!futureRef.current.length} className="flex size-9 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-30"><Redo2Icon className="size-4" /></button>
@@ -1489,6 +1554,14 @@ export function DrawingBoard() {
         {panelOpen && (
         <div className="flex max-h-[40vh] min-h-0 flex-col gap-4 overflow-y-auto border-t border-border bg-card/50 p-3 scrollbar-thin sm:max-h-none sm:w-64 sm:shrink-0 sm:border-l sm:border-t-0">
           <div className="text-xs font-semibold tracking-widest text-muted-foreground">样式</div>
+
+          <div role="group" aria-label="设置清除模式" className="flex gap-0.5 rounded-md bg-muted p-0.5">
+            {eraseModes}
+          </div>
+          {eraseMode === "local" && <div role="group" aria-label="橡皮擦粗细">
+            <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>橡皮擦粗细</span><span>{eraserSize}px</span></div>
+            <Slider value={[eraserSize]} min={4} max={60} step={2} onValueChange={([v]) => setEraserSize(v)} />
+          </div>}
 
           <div>
             <div className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground"><span>线条颜色</span></div>
