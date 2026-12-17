@@ -46,6 +46,7 @@ export type Shape = {
   h?: number;
   points?: Point[];
   text?: string;
+  textColor?: string;
   stroke: string;
   fill: string;
   strokeWidth: number;
@@ -114,15 +115,91 @@ function drawArrowHead(ctx: CanvasRenderingContext2D, from: Point, to: Point, si
   ctx.stroke();
 }
 
-function drawLabel(ctx: CanvasRenderingContext2D, s: Shape, cx: number, cy: number) {
+// A centered rectangle inside the outline, excluding sloping sides and 3D faces.
+function labelArea(s: Shape) {
+  const w = Math.abs(s.w ?? 0), h = Math.abs(s.h ?? 0);
+  switch (s.type) {
+    case "circle": case "ellipse": return [w * .7, h * .7];
+    case "diamond": return [w * .5, h * .5];
+    case "triangle": return [w * .5, h * .46];
+    case "parallelogram": return [w * .6, h];
+    case "hexagon": return [w * .65, h * .7];
+    case "star": return [w * .29, h * .29];
+    case "cloud": return [w * .54, h * .48];
+    case "cylinder": return [w, h - 3 * cylinderRy(s)];
+    case "cone": return [w * .42, (h - 2 * coneRy(s)) * .45];
+    case "cube": case "cuboid": return [w - cubeDepth(s), h - cubeDepth(s)];
+    default: return [w, h];
+  }
+}
+
+export const LABEL_FONT = '"Songti SC", "Noto Serif SC", "Microsoft YaHei", serif';
+let measurement: CanvasRenderingContext2D | undefined;
+const labelCache = new WeakMap<Shape, ReturnType<typeof fitLabel>>();
+
+/** Keep soft wraps out of the stored text. Offsets match textarea.selectionStart. */
+export function layoutLabel(s: Shape) {
+  const cached = labelCache.get(s);
+  if (cached) return cached;
+  const layout = fitLabel(s);
+  labelCache.set(s, layout);
+  return layout;
+}
+
+function fitLabel(s: Shape) {
+  const text = s.text ?? "";
+  const requested = s.fontSize ?? 16;
+  const anchor = labelAnchor(s);
+  const boxed = isBoxType(s.type);
+  const [w, h] = labelArea(s);
+  const pad = Math.min(12 + s.strokeWidth, Math.min(w, h) * .2);
+  const width = Math.max(1, w - pad), height = Math.max(1, h - pad);
+  const ctx = measurement ??= document.createElement("canvas").getContext("2d")!;
+  // Measure once in em units so fitting the height doesn't remeasure every glyph.
+  ctx.font = `100px ${LABEL_FONT}`;
+  const widths = new Map<string, number>();
+  const glyphs = Array.from(text, char => {
+    if (!widths.has(char)) widths.set(char, !boxed || char === "\n" ? 0 : ctx.measureText(char).width / 100);
+    return { char, em: widths.get(char)! };
+  });
+  function wrap(fs: number) {
+    const lines: { text: string; start: number }[] = [];
+    let start = 0, offset = 0, used = 0;
+    for (const { char, em } of glyphs) {
+      if (char === "\n" || (used > 0 && (used + em) * fs > width)) {
+        lines.push({ text: text.slice(start, offset), start });
+        start = offset + (char === "\n" ? 1 : 0);
+        used = 0;
+      }
+      if (char !== "\n") used += em;
+      offset += char.length;
+    }
+    lines.push({ text: text.slice(start), start });
+    return lines;
+  }
+  let fs = boxed ? Math.min(requested, width / Math.max(1, ...widths.values()), height / 1.3) : requested;
+  let lines = wrap(fs);
+  if (boxed && lines.length * fs * 1.3 > height) {
+    let low = height / (lines.length * 1.3), high = fs;
+    for (let i = 0; i < 12; i++) {
+      const mid = (low + high) / 2;
+      if (wrap(mid).length * mid * 1.3 <= height) low = mid;
+      else high = mid;
+    }
+    fs = low;
+    lines = wrap(fs);
+  }
+  return { fs, lines, x: anchor.x, y: anchor.y - (lines.length - 1) * fs * .65 };
+}
+
+function drawLabel(ctx: CanvasRenderingContext2D, s: Shape) {
   if (!s.text) return;
-  const fs = s.fontSize ?? 16;
-  ctx.fillStyle = s.stroke;
-  ctx.font = `${fs}px "Songti SC", "Noto Serif SC", "Microsoft YaHei", serif`;
+  const { fs, lines, x, y } = layoutLabel(s);
+  ctx.fillStyle = s.textColor ?? s.stroke;
+  ctx.font = `${fs}px ${LABEL_FONT}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  const lines = s.text.split("\n");
-  lines.forEach((ln, i) => ctx.fillText(ln, cx, cy + (i - (lines.length - 1) / 2) * fs * 1.3));
+  lines.forEach((ln, i) => ctx.fillText(ln.text, x, y + i * fs * 1.3));
 }
 
 function polyPoints(s: Shape): Point[] | null {
@@ -199,7 +276,6 @@ function drawCube(ctx: CanvasRenderingContext2D, s: Shape) {
   ctx.moveTo(x + w - d, y + d);
   ctx.lineTo(x + w, y);
   ctx.stroke();
-  drawLabel(ctx, s, x + (w - d) / 2, y + d + (h - d) / 2);
 }
 
 function coneRy(s: Shape): number {
@@ -221,7 +297,6 @@ function drawCone(ctx: CanvasRenderingContext2D, s: Shape) {
   ctx.beginPath();
   ctx.ellipse(cx, by, w / 2, ry, 0, 0, Math.PI * 2);
   ctx.stroke();
-  drawLabel(ctx, s, cx, y + h / 2 + ry / 2);
 }
 
 function cloudBeziers(s: Shape): number[][] {
@@ -254,11 +329,11 @@ function drawLineShape(ctx: CanvasRenderingContext2D, s: Shape) {
   const size = Math.max(10, s.strokeWidth * 4);
   if (hasEndHead(s.type)) drawArrowHead(ctx, { x: s.x, y: s.y }, to, size);
   if (hasBothHeads(s.type)) drawArrowHead(ctx, to, { x: s.x, y: s.y }, size);
-  drawLabel(ctx, s, (s.x + to.x) / 2, (s.y + to.y) / 2);
 }
 
-function drawShapeBody(ctx: CanvasRenderingContext2D, s: Shape) {
+function drawShapeBody(ctx: CanvasRenderingContext2D, s: Shape, extraWidth = 0) {
   applyStroke(ctx, s);
+  ctx.lineWidth += extraWidth;
   const w = s.w ?? 0;
   const h = s.h ?? 0;
   if (s.type === "rect" || s.type === "rounded" || s.type === "square") {
@@ -268,18 +343,15 @@ function drawShapeBody(ctx: CanvasRenderingContext2D, s: Shape) {
     else ctx.rect(s.x, s.y, w, h);
     fillIf(ctx, s);
     ctx.stroke();
-    drawLabel(ctx, s, s.x + w / 2, s.y + h / 2);
   } else if (s.type === "ellipse" || s.type === "circle") {
     ctx.beginPath();
     ctx.ellipse(s.x + w / 2, s.y + h / 2, Math.abs(w / 2), Math.abs(h / 2), 0, 0, Math.PI * 2);
     fillIf(ctx, s);
     ctx.stroke();
-    drawLabel(ctx, s, s.x + w / 2, s.y + h / 2);
   } else if (polyPoints(s)) {
     tracePoly(ctx, polyPoints(s)!);
     fillIf(ctx, s);
     ctx.stroke();
-    drawLabel(ctx, s, s.x + w / 2, s.y + h / 2);
   } else if (s.type === "cylinder") {
     const ry = cylinderRy(s);
     traceCylinder(ctx, s);
@@ -288,7 +360,6 @@ function drawShapeBody(ctx: CanvasRenderingContext2D, s: Shape) {
     ctx.beginPath();
     ctx.ellipse(s.x + w / 2, s.y + ry, w / 2, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
-    drawLabel(ctx, s, s.x + w / 2, s.y + h / 2 + ry / 2);
   } else if (s.type === "cube" || s.type === "cuboid") {
     drawCube(ctx, s);
   } else if (s.type === "cone") {
@@ -297,7 +368,6 @@ function drawShapeBody(ctx: CanvasRenderingContext2D, s: Shape) {
     traceCloud(ctx, s);
     fillIf(ctx, s);
     ctx.stroke();
-    drawLabel(ctx, s, s.x + w / 2, s.y + h / 2);
   } else if (isLineType(s.type)) {
     drawLineShape(ctx, s);
   } else if (s.type === "pen") {
@@ -308,19 +378,33 @@ function drawShapeBody(ctx: CanvasRenderingContext2D, s: Shape) {
       for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
       ctx.stroke();
     }
-    if (s.text) {
-      const b = localBounds(s);
-      drawLabel(ctx, s, b.x + b.w / 2, b.y + b.h / 2);
-    }
   } else if (s.type === "text") {
     const fs = s.fontSize ?? 20;
-    ctx.fillStyle = s.stroke;
+    ctx.fillStyle = s.textColor ?? s.stroke;
     ctx.font = `${fs}px "Songti SC", "Noto Serif SC", "Microsoft YaHei", serif`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     const lines = (s.text ?? "").split("\n");
     lines.forEach((ln, i) => ctx.fillText(ln, s.x, s.y + i * fs * 1.3));
   }
+  if (s.type !== "text") drawLabel(ctx, s);
+}
+
+/** Editor overlay in the object's local frame. Keep arrowheads and dashes at their original size. */
+export function drawSelectionHighlight(ctx: CanvasRenderingContext2D, s: Shape, unit: number) {
+  ctx.save();
+  if (s.type === "text") {
+    const fs = s.fontSize ?? 20;
+    ctx.font = `${fs}px ${LABEL_FONT}`;
+    ctx.fillStyle = "rgba(239, 90, 51, 0.16)";
+    (s.text ?? "").split("\n").forEach((line, i) => {
+      const width = ctx.measureText(line).width;
+      ctx.fillRect(s.x - 3 * unit, s.y + i * fs * 1.3, width + 6 * unit, fs * 1.25);
+    });
+  } else {
+    drawShapeBody(ctx, { ...s, stroke: "rgba(239, 90, 51, 0.34)", fill: TRANSPARENT, text: undefined }, 7 * unit);
+  }
+  ctx.restore();
 }
 
 export function drawShape(ctx: CanvasRenderingContext2D, s: Shape) {
@@ -395,7 +479,8 @@ export function shapeCenter(s: Shape): Point {
 /** Where drawLabel places this shape's text, in the unrotated frame. */
 export function labelAnchor(s: Shape): Point {
   if (s.type === "cylinder") return { x: s.x + (s.w ?? 0) / 2, y: s.y + (s.h ?? 0) / 2 + cylinderRy(s) / 2 };
-  if (s.type === "cone") return { x: s.x + (s.w ?? 0) / 2, y: s.y + (s.h ?? 0) / 2 + coneRy(s) / 2 };
+  if (s.type === "triangle") return { x: s.x + (s.w ?? 0) / 2, y: s.y + (s.h ?? 0) * .73 };
+  if (s.type === "cone") return { x: s.x + (s.w ?? 0) / 2, y: s.y + ((s.h ?? 0) - 2 * coneRy(s)) * .72 };
   if (s.type === "cube" || s.type === "cuboid") {
     const d = cubeDepth(s);
     return { x: s.x + ((s.w ?? 0) - d) / 2, y: s.y + d + ((s.h ?? 0) - d) / 2 };
@@ -575,6 +660,8 @@ export function serializeScene(scene: Scene): string {
 }
 
 export function normalizeShape(s: Shape): Shape {
+  // Freeze the original label color before a legacy drawing can be restyled.
+  if (s.textColor === undefined) s = { ...s, textColor: s.stroke };
   if (isBoxType(s.type)) {
     let x = s.x;
     let y = s.y;
@@ -610,15 +697,14 @@ function svgStyle(s: Shape): string {
   return `fill="${fill}" stroke="${s.stroke}" stroke-width="${s.strokeWidth}" stroke-linejoin="round" stroke-linecap="round"`;
 }
 
-function svgLabel(s: Shape, cx: number, cy: number): string {
+function svgLabel(s: Shape): string {
   if (!s.text) return "";
-  const fs = s.fontSize ?? 16;
-  const lines = s.text.split("\n");
-  const baseY = cy - ((lines.length - 1) / 2) * fs * 1.3 + fs * 0.35;
+  const { fs, lines, x, y } = layoutLabel(s);
+  const baseY = y + fs * 0.35;
   const tspans = lines
-    .map((ln, i) => `<tspan x="${cx}" y="${baseY + i * fs * 1.3}">${xmlEscape(ln)}</tspan>`)
+    .map((ln, i) => `<tspan x="${x}" y="${baseY + i * fs * 1.3}" xml:space="preserve">${xmlEscape(ln.text)}</tspan>`)
     .join("");
-  return `<text text-anchor="middle" font-size="${fs}" fill="${s.stroke}" stroke="none" font-family="${SVG_FONT}">${tspans}</text>`;
+  return `<text text-anchor="middle" font-size="${fs}" fill="${s.textColor ?? s.stroke}" stroke="none" font-family="${SVG_FONT}">${tspans}</text>`;
 }
 
 function svgArrowHead(from: Point, to: Point, size: number, s: Shape): string {
@@ -635,14 +721,14 @@ function shapeBodyToSvg(s: Shape): string {
   const style = svgStyle(s);
   if (s.type === "rect" || s.type === "rounded" || s.type === "square") {
     const r = s.type === "rounded" ? Math.min(12, w / 2, h / 2) : 0;
-    return `<rect x="${s.x}" y="${s.y}" width="${w}" height="${h}" rx="${r}" ${style}/>` + svgLabel(s, s.x + w / 2, s.y + h / 2);
+    return `<rect x="${s.x}" y="${s.y}" width="${w}" height="${h}" rx="${r}" ${style}/>` + svgLabel(s);
   }
   if (s.type === "ellipse" || s.type === "circle") {
-    return `<ellipse cx="${s.x + w / 2}" cy="${s.y + h / 2}" rx="${w / 2}" ry="${h / 2}" ${style}/>` + svgLabel(s, s.x + w / 2, s.y + h / 2);
+    return `<ellipse cx="${s.x + w / 2}" cy="${s.y + h / 2}" rx="${w / 2}" ry="${h / 2}" ${style}/>` + svgLabel(s);
   }
   const poly = polyPoints(s);
   if (poly) {
-    return `<polygon points="${poly.map((p) => `${p.x},${p.y}`).join(" ")}" ${style}/>` + svgLabel(s, s.x + w / 2, s.y + h / 2);
+    return `<polygon points="${poly.map((p) => `${p.x},${p.y}`).join(" ")}" ${style}/>` + svgLabel(s);
   }
   if (s.type === "cylinder") {
     const ry = cylinderRy(s);
@@ -651,7 +737,7 @@ function shapeBodyToSvg(s: Shape): string {
     return (
       `<path d="${d}" ${style}/>` +
       `<ellipse cx="${cx}" cy="${yt}" rx="${w / 2}" ry="${ry}" fill="none" stroke="${s.stroke}" stroke-width="${s.strokeWidth}"/>` +
-      svgLabel(s, cx, y + h / 2 + ry / 2)
+      svgLabel(s)
     );
   }
   if (s.type === "cube" || s.type === "cuboid") {
@@ -661,7 +747,7 @@ function shapeBodyToSvg(s: Shape): string {
     return (
       `<path d="${sil}" ${style}/>` +
       `<path d="${inner}" fill="none" stroke="${s.stroke}" stroke-width="${s.strokeWidth}" stroke-linejoin="round" stroke-linecap="round"/>` +
-      svgLabel(s, x + (w - d) / 2, y + d + (h - d) / 2)
+      svgLabel(s)
     );
   }
   if (s.type === "cone") {
@@ -671,13 +757,13 @@ function shapeBodyToSvg(s: Shape): string {
     return (
       `<path d="${d}" ${style}/>` +
       `<ellipse cx="${cx}" cy="${by}" rx="${w / 2}" ry="${ry}" fill="none" stroke="${s.stroke}" stroke-width="${s.strokeWidth}"/>` +
-      svgLabel(s, cx, y + h / 2 + ry / 2)
+      svgLabel(s)
     );
   }
   if (s.type === "cloud") {
     const b = cloudBeziers(s);
     const d = `M ${b[0][0]} ${b[0][1]} ` + b.slice(1).map((c) => `C ${c.join(" ")}`).join(" ") + " Z";
-    return `<path d="${d}" ${style}/>` + svgLabel(s, s.x + w / 2, s.y + h / 2);
+    return `<path d="${d}" ${style}/>` + svgLabel(s);
   }
   if (isLineType(s.type)) {
     const to = { x: s.x2 ?? s.x, y: s.y2 ?? s.y };
@@ -686,15 +772,14 @@ function shapeBodyToSvg(s: Shape): string {
     const size = Math.max(10, s.strokeWidth * 4);
     if (hasEndHead(s.type)) out += svgArrowHead({ x: s.x, y: s.y }, to, size, s);
     if (hasBothHeads(s.type)) out += svgArrowHead(to, { x: s.x, y: s.y }, size, s);
-    out += svgLabel(s, (s.x + to.x) / 2, (s.y + to.y) / 2);
+    out += svgLabel(s);
     return out;
   }
   if (s.type === "pen") {
     const pts = s.points ?? [];
-    const b = localBounds(s);
     return (
       `<polyline points="${pts.map((p) => `${p.x},${p.y}`).join(" ")}" fill="none" stroke="${s.stroke}" stroke-width="${s.strokeWidth}" stroke-linejoin="round" stroke-linecap="round"/>` +
-      svgLabel(s, b.x + b.w / 2, b.y + b.h / 2)
+      svgLabel(s)
     );
   }
   const fs = s.fontSize ?? 20;
@@ -702,7 +787,7 @@ function shapeBodyToSvg(s: Shape): string {
   const tspans = lines
     .map((ln, i) => `<tspan x="${s.x}" y="${s.y + fs * 0.9 + i * fs * 1.3}">${xmlEscape(ln)}</tspan>`)
     .join("");
-  return `<text font-size="${fs}" fill="${s.stroke}" stroke="none" font-family="${SVG_FONT}">${tspans}</text>`;
+  return `<text font-size="${fs}" fill="${s.textColor ?? s.stroke}" stroke="none" font-family="${SVG_FONT}">${tspans}</text>`;
 }
 
 function shapeToSvg(s: Shape): string {

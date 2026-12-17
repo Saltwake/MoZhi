@@ -24,7 +24,8 @@ import {
   RotateCwIcon,
   SaveIcon,
   ScissorsIcon,
-  SettingsIcon,
+  LayersIcon,
+  PaletteIcon,
   SquareIcon,
   Trash2Icon,
   Undo2Icon,
@@ -47,6 +48,7 @@ import {
 import {
   cloneScene,
   drawScene,
+  drawSelectionHighlight,
   emptyScene,
   erasePen,
   hitTest,
@@ -54,6 +56,8 @@ import {
   isBoxType,
   isLineType,
   labelAnchor,
+  layoutLabel,
+  LABEL_FONT,
   localBounds,
   normalizeShape,
   parseScene,
@@ -97,6 +101,38 @@ type Guide = {
 const EMPTY_GUIDE: Guide = { v: [], h: [] };
 
 const SWATCHES = ["#23262e", "#bf3b2b", "#2f7d6e", "#c08a2e", "#5b7db1", "#9a6bb0", "#4a8f9c", "#ffffff"];
+
+function ColorPicker({ label, value, onChange, allowTransparent = false }: {
+  label: string;
+  value: string;
+  onChange: (color: string) => void;
+  allowTransparent?: boolean;
+}) {
+  const custom = !SWATCHES.includes(value) && value !== TRANSPARENT;
+  return (
+    <div role="group" aria-label={label}>
+      <div className="mb-1.5 text-xs text-muted-foreground">{label}</div>
+      <div className="flex flex-wrap items-center gap-[3px]">
+        {allowTransparent && (
+          <button type="button" aria-label="无填充" aria-pressed={value === TRANSPARENT} onClick={() => onChange(TRANSPARENT)}
+            className="size-5 rounded-full border-2 border-border text-xs aria-pressed:border-foreground"
+            style={{ background: "repeating-conic-gradient(#ddd 0% 25%, #fff 0% 50%) 50% / 8px 8px" }}>∅</button>
+        )}
+        {SWATCHES.map(color => (
+          <button key={color} type="button" aria-label={`${label} ${color}`} aria-pressed={value === color}
+            onClick={() => onChange(color)} style={{ background: color }}
+            className="size-5 rounded-full border border-border aria-pressed:ring-2 aria-pressed:ring-foreground aria-pressed:ring-offset-1" />
+        ))}
+        <label title={`自定义${label}`} className={cn("relative size-5 cursor-pointer overflow-hidden rounded-full border border-border focus-within:ring-2", custom && "ring-2 ring-foreground ring-offset-1")}
+          style={{ background: custom ? value : "conic-gradient(#bf3b2b,#c08a2e,#2f7d6e,#5b7db1,#9a6bb0,#bf3b2b)" }}>
+          <input type="color" aria-label={`自定义${label}`} value={value === TRANSPARENT ? "#ffffff" : value}
+            onChange={e => onChange(e.target.value)} className="absolute inset-0 size-full cursor-pointer opacity-0" />
+        </label>
+      </div>
+    </div>
+  );
+}
+
 const TOOLS: { tool: Tool; label: string; Icon: typeof SquareIcon; key: string }[] = [
   { tool: "select", label: "选择 / 移动 (V)", Icon: MousePointer2Icon, key: "v" },
   { tool: "rect", label: "矩形 (R)", Icon: SquareIcon, key: "r" },
@@ -295,9 +331,10 @@ export function DrawingBoard() {
   const [tool, setTool] = useState<Tool>("select");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   useEffect(() => {
-    if (tool === "pen" || tool === "erase") setSelectedId(null);
+    if (tool !== "select") setSelectedId(null);
   }, [tool]);
   const [stroke, setStroke] = useState("#23262e");
+  const [textColor, setTextColor] = useState("#23262e");
   const [fill, setFill] = useState(TRANSPARENT);
   const [strokeWidth, setStrokeWidth] = useState(2.5);
   const [eraserSize, setEraserSize] = useState(20);
@@ -361,6 +398,18 @@ export function DrawingBoard() {
       : sceneRef.current;
     drawScene(ctx, liveScene);
 
+    // A click starts text editing. Keep the selected object visible under the caret.
+    const sel = liveScene.shapes.find(s => s.id === selectedRef.current);
+    if (sel) {
+      const c = shapeCenter(sel);
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(((sel.rot ?? 0) * Math.PI) / 180);
+      ctx.translate(-c.x, -c.y);
+      drawSelectionHighlight(ctx, sel, 1 / view.scale);
+      ctx.restore();
+    }
+
     for (const s of sceneRef.current.shapes) {
       if (!s.locked) continue;
       const b = shapeBounds(s);
@@ -389,12 +438,13 @@ export function DrawingBoard() {
 
     // In-place text caret, drawn in the shape's rotated frame so it follows rotation.
     if (ed) {
-      const s = sceneRef.current.shapes.find((x) => x.id === ed.id);
+      const s = liveScene.shapes.find((x) => x.id === ed.id);
       if (s) {
         const el = editInputRef.current;
         const value = ed.value;
         const caret = Math.min(el?.selectionStart ?? value.length, value.length);
-        const fs = s.fontSize ?? (s.type === "text" ? 20 : 16);
+        const layout = s.type === "text" ? null : layoutLabel(s);
+        const fs = layout?.fs ?? s.fontSize ?? 20;
         const c = shapeCenter(s);
         ctx.save();
         if (s.rot) {
@@ -402,26 +452,25 @@ export function DrawingBoard() {
           ctx.rotate((s.rot * Math.PI) / 180);
           ctx.translate(-c.x, -c.y);
         }
-        ctx.font = `${fs}px "Songti SC", "Noto Serif SC", "Microsoft YaHei", serif`;
-        ctx.fillStyle = s.stroke;
-        const lines = value.split("\n");
-        const upto = value.slice(0, caret).split("\n");
-        const li = upto.length - 1;
+        ctx.font = `${fs}px ${LABEL_FONT}`;
+        ctx.fillStyle = s.textColor ?? s.stroke;
         const blink = Math.floor(performance.now() / 530) % 2 === 0;
         if (blink) {
           let cx: number;
           let cy: number;
-          if (s.type === "text") {
+          if (!layout) {
+            const upto = value.slice(0, caret).split("\n");
+            const li = upto.length - 1;
             ctx.textAlign = "left";
-            cx = s.x + ctx.measureText(lines[li].slice(0, upto[li].length)).width;
+            cx = s.x + ctx.measureText(upto[li]).width;
             cy = s.y + li * fs * 1.3 - fs * 0.1;
           } else {
             ctx.textAlign = "center";
-            const a = labelAnchor(s);
-            const lineW = ctx.measureText(lines[li]).width;
-            const preW = ctx.measureText(upto[li]).width;
-            cx = a.x - lineW / 2 + preW;
-            cy = a.y + (li - (lines.length - 1) / 2) * fs * 1.3 - fs * 0.6;
+            let li = 0;
+            while (layout.lines[li + 1]?.start <= caret) li++;
+            const line = layout.lines[li];
+            cx = layout.x - ctx.measureText(line.text).width / 2 + ctx.measureText(value.slice(line.start, caret)).width;
+            cy = layout.y + li * fs * 1.3 - fs * 0.6;
           }
           ctx.fillRect(cx, cy, 1.5 / view.scale, fs * 1.2);
         }
@@ -429,7 +478,6 @@ export function DrawingBoard() {
       }
     }
 
-    const sel = sceneRef.current.shapes.find((s) => s.id === selectedRef.current);
     if (sel && !(ed && ed.id === sel.id)) {
       const b = localBounds(sel);
       const c = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
@@ -793,7 +841,7 @@ export function DrawingBoard() {
   }, [commit]);
 
   function newShape(type: ShapeType, p: Point): Shape {
-    const base = { id: shapeId(), stroke, fill, strokeWidth, fontSize, rot };
+    const base = { id: shapeId(), stroke, textColor, fill, strokeWidth, fontSize, rot };
     if (isBoxType(type)) {
       return { ...base, type, x: p.x, y: p.y, w: 0, h: 0 };
     }
@@ -1238,6 +1286,7 @@ export function DrawingBoard() {
   /** Drag a shape from the library onto the canvas; a plain click arms the draw tool. */
   function onLibPointerDown(e: React.PointerEvent, type: ShapeType) {
     e.preventDefault();
+    if (editRef.current) commitEditor();
     const startX = e.clientX;
     const startY = e.clientY;
     let moved = false;
@@ -1312,16 +1361,33 @@ export function DrawingBoard() {
     return () => window.removeEventListener("keydown", onKey);
   }, [open, undo, redo, deleteSelected, duplicateSelected, nudgeSelected, copySelected, cutSelected, pasteShapes, scheduleRender, snap]);
 
-  const selectedShape = scene.shapes.find((s) => s.id === selectedId);
+  const layerIndex = scene.shapes.findIndex((s) => s.id === selectedId);
+  const selectedShape = scene.shapes[layerIndex];
+  const subject = tool === "select" ? selectedShape?.type : tool;
+  const subjectName = subject === "pen" ? (selectedShape ? "笔迹" : "画笔")
+    : subject === "erase" ? "橡皮擦" : subject === "text" ? "文字"
+    : LIB_ITEMS.find(item => item.type === subject)?.label;
+
+  function moveLayer(to: number) {
+    const scene = sceneRef.current;
+    const from = scene.shapes.findIndex(s => s.id === selectedId);
+    if (from < 0 || scene.shapes[from].locked || to === from || to < 0 || to >= scene.shapes.length) return;
+    const shapes = scene.shapes.slice();
+    const [shape] = shapes.splice(from, 1);
+    shapes.splice(to, 0, shape);
+    commit({ ...scene, shapes });
+  }
   const menuShape = menu?.id ? scene.shapes.find((s) => s.id === menu.id) : undefined;
   const activeStroke = selectedShape?.stroke ?? stroke;
+  const activeTextColor = selectedShape ? selectedShape.textColor ?? selectedShape.stroke : textColor;
   const activeFill = selectedShape?.fill ?? fill;
   const activeWidth = selectedShape?.strokeWidth ?? strokeWidth;
-  const activeFont = selectedShape?.fontSize ?? fontSize;
+  const activeFont = selectedShape ? selectedShape.fontSize ?? (selectedShape.type === "text" ? 20 : 16) : fontSize;
   const activeRot = selectedShape?.rot ?? rot;
 
-  function applyStyle(patch: Partial<Pick<Shape, "stroke" | "fill" | "strokeWidth" | "fontSize" | "rot">>) {
+  function applyStyle(patch: Partial<Pick<Shape, "stroke" | "textColor" | "fill" | "strokeWidth" | "fontSize" | "rot">>) {
     if (patch.stroke !== undefined) setStroke(patch.stroke);
+    if (patch.textColor !== undefined) setTextColor(patch.textColor);
     if (patch.fill !== undefined) setFill(patch.fill);
     if (patch.strokeWidth !== undefined) setStrokeWidth(patch.strokeWidth);
     if (patch.fontSize !== undefined) setFontSize(patch.fontSize);
@@ -1421,7 +1487,10 @@ export function DrawingBoard() {
     }
   }
 
-  const [panelOpen, setPanelOpen] = useState(false);
+  const panelRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    panelRef.current?.scrollTo(0, 0);
+  }, [tool, selectedId]);
 
   if (!open) return null;
 
@@ -1443,9 +1512,8 @@ export function DrawingBoard() {
 
   return (
     <div className="fixed inset-y-0 left-11 right-0 z-50 flex flex-col bg-background paper-grain md:left-(--side-left) md:right-(--ai-w)">
-      <div className={cn("absolute top-2 z-10 flex flex-col items-center gap-1 rounded-lg border border-border bg-card/80 p-1 shadow-sm backdrop-blur transition-[right] duration-200", panelOpen ? "right-2 sm:right-[16.5rem]" : "right-2")}>
+      <div className="absolute right-2 top-2 z-10 flex flex-col items-center gap-1 rounded-lg border border-border bg-card/80 p-1 shadow-sm backdrop-blur sm:right-[16.5rem]">
         <Button size="icon-sm" variant="ghost" onClick={() => patchUi({ drawingOpen: false, drawingSceneId: null })} aria-label="关闭画图" title="关闭画图"><XIcon /></Button>
-        <Button size="icon-sm" variant={panelOpen ? "secondary" : "ghost"} onClick={() => setPanelOpen((v) => !v)} aria-label="设置" aria-pressed={panelOpen} title="样式设置"><SettingsIcon /></Button>
         <span className="h-px w-full bg-border" />
         <input ref={fileRef} type="file" hidden accept=".json,.png,.jpg,.jpeg,.webp" aria-label="选择画图文件"
           onChange={(event) => {
@@ -1551,65 +1619,63 @@ export function DrawingBoard() {
         </div>
 
         {/* properties */}
-        {panelOpen && (
-        <div className="flex max-h-[40vh] min-h-0 flex-col gap-4 overflow-y-auto border-t border-border bg-card/50 p-3 scrollbar-thin sm:max-h-none sm:w-64 sm:shrink-0 sm:border-l sm:border-t-0">
-          <div className="text-xs font-semibold tracking-widest text-muted-foreground">样式</div>
-
-          <div role="group" aria-label="设置清除模式" className="flex gap-0.5 rounded-md bg-muted p-0.5">
-            {eraseModes}
+        <aside ref={panelRef} aria-label="外观" className="flex h-[34vh] min-h-0 flex-col gap-4 overflow-y-auto border-t border-border bg-card px-3 pb-3 scrollbar-thin sm:h-auto sm:w-64 sm:shrink-0 sm:border-l sm:border-t-0">
+          <div className="sticky top-0 z-10 flex items-center gap-2 border-b bg-card py-3 text-sm font-semibold">
+            <PaletteIcon className="size-4" />外观
+            {subjectName && <span className="ml-auto text-xs font-normal text-muted-foreground">{subjectName}</span>}
           </div>
-          {eraseMode === "local" && <div role="group" aria-label="橡皮擦粗细">
-            <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>橡皮擦粗细</span><span>{eraserSize}px</span></div>
-            <Slider value={[eraserSize]} min={4} max={60} step={2} onValueChange={([v]) => setEraserSize(v)} />
-          </div>}
-
-          <div>
-            <div className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground"><span>线条颜色</span></div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {SWATCHES.map((c) => (
-                <button key={c} onClick={() => applyStyle({ stroke: c })} aria-label={`线条颜色 ${c}`} className={cn("size-6 rounded-full border-2", activeStroke === c ? "border-foreground" : "border-border")} style={{ background: c }} />
-              ))}
-              <label className="relative flex size-6 cursor-pointer items-center justify-center overflow-hidden rounded-full border-2 border-border" title="自定义颜色">
-                <span className="absolute inset-0" style={{ background: "conic-gradient(#bf3b2b,#c08a2e,#2f7d6e,#5b7db1,#9a6bb0,#bf3b2b)" }} />
-                <input type="color" value={activeStroke} onChange={(e) => applyStyle({ stroke: e.target.value })} className="absolute inset-0 cursor-pointer opacity-0" />
-              </label>
+          {tool === "select" && selectedShape && (
+            <div role="group" aria-label="图层">
+              <div className="mb-2 flex items-center gap-1.5 text-xs font-medium">
+                <LayersIcon className="size-4" />图层
+                <span className="ml-auto tabular-nums text-muted-foreground">{layerIndex + 1} / {scene.shapes.length}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <Button size="xs" variant="outline" disabled={selectedShape.locked || layerIndex === scene.shapes.length - 1} onClick={() => moveLayer(scene.shapes.length - 1)}>置顶</Button>
+                <Button size="xs" variant="outline" disabled={selectedShape.locked || layerIndex === 0} onClick={() => moveLayer(0)}>置底</Button>
+                <Button size="xs" variant="outline" disabled={selectedShape.locked || layerIndex === scene.shapes.length - 1} onClick={() => moveLayer(layerIndex + 1)}>上移一层</Button>
+                <Button size="xs" variant="outline" disabled={selectedShape.locked || layerIndex === 0} onClick={() => moveLayer(layerIndex - 1)}>下移一层</Button>
+              </div>
             </div>
-          </div>
-
-          <div>
-            <div className="mb-1.5 text-xs text-muted-foreground">填充颜色</div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button onClick={() => applyStyle({ fill: TRANSPARENT })} aria-label="无填充" className={cn("flex size-6 items-center justify-center rounded-full border-2 text-[10px]", activeFill === TRANSPARENT ? "border-foreground" : "border-border")} style={{ background: "repeating-conic-gradient(#ddd 0% 25%, #fff 0% 50%) 50% / 8px 8px" }}>∅</button>
-              {SWATCHES.map((c) => (
-                <button key={c} onClick={() => applyStyle({ fill: c })} aria-label={`填充颜色 ${c}`} className={cn("size-6 rounded-full border-2", activeFill === c ? "border-foreground" : "border-border")} style={{ background: c }} />
-              ))}
-              <label className="relative flex size-6 cursor-pointer items-center justify-center overflow-hidden rounded-full border-2 border-border" title="自定义填充">
-                <span className="absolute inset-0" style={{ background: "conic-gradient(#bf3b2b,#c08a2e,#2f7d6e,#5b7db1,#9a6bb0,#bf3b2b)" }} />
-                <input type="color" value={activeFill === TRANSPARENT ? "#ffffff" : activeFill} onChange={(e) => applyStyle({ fill: e.target.value })} className="absolute inset-0 cursor-pointer opacity-0" />
-              </label>
+          )}
+          {tool === "erase" && <>
+            <div role="group" aria-label="外观清除模式" className="flex gap-0.5 rounded-md bg-muted p-0.5">
+              {eraseModes}
             </div>
-          </div>
+            {eraseMode === "local" && <div role="group" aria-label="橡皮擦粗细">
+              <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>橡皮擦粗细</span><span>{eraserSize}px</span></div>
+              <Slider value={[eraserSize]} min={4} max={60} step={2} onValueChange={([v]) => setEraserSize(v)} />
+            </div>}
+          </>}
 
-          <div>
-            <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>线条粗细</span><span>{activeWidth}px</span></div>
-            <Slider value={[activeWidth]} min={1} max={16} step={0.5} onValueChange={([v]) => applyStyle({ strokeWidth: v })} />
-          </div>
+          {subject && subject !== "erase" && <>
+            {subject !== "text" && <ColorPicker label="线条颜色" value={activeStroke} onChange={stroke => applyStyle({ stroke })} />}
+            {isBoxType(subject) && <ColorPicker label="填充颜色" value={activeFill} allowTransparent onChange={fill => applyStyle({ fill })} />}
+            {(subject !== "pen" || !!selectedShape?.text) && (
+              <ColorPicker label="文字颜色" value={activeTextColor} onChange={textColor => applyStyle({ textColor })} />
+            )}
 
-          <div>
-            <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>文字大小</span><span>{activeFont}px</span></div>
-            <Slider value={[activeFont]} min={12} max={72} step={1} onValueChange={([v]) => applyStyle({ fontSize: v })} />
-          </div>
+            {subject !== "text" && <div>
+              <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>线条粗细</span><span>{activeWidth}px</span></div>
+              <Slider value={[activeWidth]} min={1} max={16} step={0.5} onValueChange={([v]) => applyStyle({ strokeWidth: v })} />
+            </div>}
 
-          <div>
-            <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>旋转</span><span>{Math.round(activeRot)}°</span></div>
-            <Slider value={[activeRot]} min={-180} max={180} step={1} onValueChange={([v]) => applyStyle({ rot: v })} />
-            <div className="mt-2 flex gap-1.5">
-              <Button size="xs" variant="outline" title="逆时针旋转 90°" onClick={() => applyStyle({ rot: normRot(activeRot - 90) })}><RotateCcwIcon /> 90°</Button>
-              <Button size="xs" variant="outline" title="顺时针旋转 90°" onClick={() => applyStyle({ rot: normRot(activeRot + 90) })}><RotateCwIcon /> 90°</Button>
-              <Button size="xs" variant="outline" onClick={() => applyStyle({ rot: 0 })}>回正</Button>
-            </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">也可选中图形后拖动顶部圆点自由旋转，按住 Shift 吸附 15°。</p>
-          </div>
+            {(subject !== "pen" || !!selectedShape?.text) && <div>
+              <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>文字大小</span><span>{activeFont}px</span></div>
+              <Slider value={[activeFont]} min={12} max={72} step={1} onValueChange={([v]) => applyStyle({ fontSize: v })} />
+            </div>}
+
+            {tool === "select" && <div>
+              <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground"><span>旋转</span><span>{Math.round(activeRot)}°</span></div>
+              <Slider value={[activeRot]} min={-180} max={180} step={1} onValueChange={([v]) => applyStyle({ rot: v })} />
+              <div className="mt-2 flex gap-1.5">
+                <Button size="xs" variant="outline" title="逆时针旋转 90°" onClick={() => applyStyle({ rot: normRot(activeRot - 90) })}><RotateCcwIcon /> 90°</Button>
+                <Button size="xs" variant="outline" title="顺时针旋转 90°" onClick={() => applyStyle({ rot: normRot(activeRot + 90) })}><RotateCwIcon /> 90°</Button>
+                <Button size="xs" variant="outline" onClick={() => applyStyle({ rot: 0 })}>回正</Button>
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">也可选中图形后拖动顶部圆点自由旋转，按住 Shift 吸附 15°。</p>
+            </div>}
+          </>}
 
           <div className="text-xs font-semibold tracking-widest text-muted-foreground">视图</div>
           <div>
@@ -1649,8 +1715,7 @@ export function DrawingBoard() {
           <p className="mt-auto text-[11px] leading-relaxed text-muted-foreground">
             从左侧图形库拖到画布放置；单击图形直接在中间输入文字（Enter 完成，Shift+Enter 换行，Esc 取消）；拖四角缩放，拖顶部圆点旋转（Shift 吸附 15°），箭头/直线拖端点；右键图形打开菜单（删除 / 剪切 / 复制 / 粘贴 / 复制为图像 / SVG / 锁定）；双击空白处添加独立文字；Ctrl+C/X/V 复制剪切粘贴，Ctrl+D 副本，方向键微调，Delete 删除，Ctrl+Z 撤销。
           </p>
-        </div>
-        )}
+        </aside>
       </div>
 
       {menu && (

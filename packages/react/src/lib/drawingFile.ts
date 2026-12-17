@@ -64,6 +64,7 @@ export function importScene(source: string): Scene {
   const shapes = input.shapes.map((s: Shape) => {
     if (!s || typeof s.id !== "string" || !s.id || ids.has(s.id) || !finite(s.x) || !finite(s.y) ||
         !color(s.fill) || !color(s.stroke) || !finite(s.strokeWidth) || s.strokeWidth < 0 || s.strokeWidth > 1024 ||
+        (s.textColor !== undefined && !color(s.textColor)) ||
         (s.text !== undefined && (typeof s.text !== "string" || s.text.length > 50000)) ||
         (s.locked !== undefined && typeof s.locked !== "boolean") ||
         [s.fontSize, s.rot, s.w, s.h, s.x2, s.y2].some(v => v !== undefined && !finite(v))) return fail();
@@ -76,9 +77,9 @@ export function importScene(source: string): Scene {
           !s.points.every(p => p && finite(p.x) && finite(p.y))) return fail();
     } else if (s.type !== "text") return fail();
     ids.add(s.id);
-    const { id, type, x, y, w, h, x2, y2, text, stroke, fill, strokeWidth, fontSize, rot, locked } = s;
+    const { id, type, x, y, w, h, x2, y2, text, textColor, stroke, fill, strokeWidth, fontSize, rot, locked } = s;
     const points = type === "pen" ? s.points?.map(({ x, y }) => ({ x, y })) : undefined;
-    return normalizeShape({ id, type, x, y, w, h, x2, y2, points, text, stroke, fill, strokeWidth, fontSize, rot, locked });
+    return normalizeShape({ id, type, x, y, w, h, x2, y2, points, text, textColor, stroke, fill, strokeWidth, fontSize, rot, locked });
   });
   const result: Scene = { shapes, background: color(input.background) ? input.background : "#fffdf8" };
   if (input.backdrop) {

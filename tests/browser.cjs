@@ -11,10 +11,22 @@ const scene = {
 };
 const file = (name, data) => ({ name, mimeType:"application/json", buffer:Buffer.from(JSON.stringify(data)) });
 
+async function hasHighlight(canvas, x, y) {
+  return canvas.evaluate(async (el, [x, y]) => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const data = el.getContext("2d").getImageData(x - 4, y - 4, 9, 9).data;
+    return data.some((red, i) => i % 4 === 0 && red - data[i + 1] > 35);
+  }, [x, y]);
+}
+
 async function checkPen(page, root) {
   const pen = button(root, "画笔 (P)");
   const pointer = button(root, "选择 / 移动 (V)");
+  const appearance = root.getByRole("complementary", { name: "外观" });
+  await appearance.waitFor();
   await pen.click();
+  await appearance.getByText("线条粗细").waitFor();
+  assert.equal(await appearance.getByText("填充颜色").count(), 0);
   const canvas = root.locator("canvas:visible");
   await canvas.scrollIntoViewIfNeeded();
   const box = await canvas.boundingBox();
@@ -39,10 +51,27 @@ async function checkPen(page, root) {
   await page.keyboard.press("v");
   assert.equal(await pointer.getAttribute("aria-pressed"), "true");
   await button(root, "矩形").click();
+  await appearance.getByText("填充颜色").waitFor();
   await draw(0.7);
   await root.getByText(/^3 个对象/).waitFor();
   assert.equal(await pointer.getAttribute("aria-pressed"), "true");
+  const layers = appearance.getByRole("group", { name: "图层" });
+  await layers.getByText("3 / 3").waitFor();
+  await button(layers, "置底").click();
+  await layers.getByText("1 / 3").waitFor();
+  await button(layers, "上移一层").click();
+  await layers.getByText("2 / 3").waitFor();
+  await button(layers, "下移一层").click();
+  await button(layers, "置顶").click();
+  await layers.getByText("3 / 3").waitFor();
+  await page.mouse.click(box.x + box.width * .3 + 45, box.y + box.height * .3 + 12);
+  await layers.getByText("1 / 3").waitFor();
+  assert.ok(await hasHighlight(canvas, box.width * .3 + 25, box.height * .3 + 7), "单击笔迹后应沿笔迹高亮");
+  await button(layers, "置顶").click();
+  await layers.getByText("3 / 3").waitFor();
+  await button(root, "撤销").click();
   await pen.click();
+  assert.equal(await layers.count(), 0);
   // Start off-grid and draw through the rectangle's top and bottom edges.
   const x = Math.round(box.x + box.width * 0.3) + 40;
   const y = Math.round(box.y + box.height / 2) + 36;
@@ -85,7 +114,7 @@ async function checkPen(page, root) {
   assert.equal(await eraser.getAttribute("title"), "橡皮擦");
   await page.keyboard.press("e");
   assert.equal(await eraser.getAttribute("aria-pressed"), "true");
-  const modes = root.getByRole("group", { name: "设置清除模式" });
+  const modes = root.getByRole("group", { name: "外观清除模式" });
   assert.equal(await button(rail, "局部清除").getAttribute("aria-pressed"), "true");
   const cutY = Math.round(box.y + box.height * 0.63);
   const sampleInk = () => canvas.evaluate(async (el, { x, y }) => {
@@ -102,22 +131,17 @@ async function checkPen(page, root) {
   await button(root, "撤销").click();
   await root.getByText(/^4 个对象/).waitFor();
   assert.deepEqual(await sampleInk(), [true, true, true]);
-  const settings = root.getByTitle("样式设置", { exact: true });
-  await settings.click();
   const size = root.getByRole("group", { name: "橡皮擦粗细" }).getByRole("slider");
   assert.equal(await size.getAttribute("aria-valuenow"), "20");
+  assert.equal(await appearance.getByText("线条粗细").count(), 0);
   await size.press("End");
   assert.equal(await size.getAttribute("aria-valuenow"), "60");
-  await root.getByText("2.5px", { exact: true }).waitFor();
-  await settings.click();
   await page.mouse.click(x, cutY);
   await root.getByText(/^5 个对象/).waitFor();
   assert.deepEqual(await sampleInk(), [false, false, false], "调大橡皮擦后应扩大擦除范围");
   await button(root, "撤销").click();
-  await settings.click();
   await size.press("Home");
   assert.equal(await size.getAttribute("aria-valuenow"), "4");
-  await settings.click();
   await page.mouse.click(x + 24, box.y + (before[0] + before[1]) / 2);
   await root.getByText(/^3 个对象/).waitFor();
   assert.deepEqual(await rectangleEdges(), [], "单击矩形应删除整个形状");
@@ -126,24 +150,66 @@ async function checkPen(page, root) {
   assert.equal(await rail.count(), 0);
   await eraser.click();
   assert.equal(await button(rail, "全局清除").getAttribute("aria-pressed"), "true");
-  await settings.click();
   assert.equal(await button(modes, "全局清除").getAttribute("aria-pressed"), "true");
   assert.equal(await size.count(), 0);
-  await settings.click();
   await page.mouse.click(x, cutY);
   await root.getByText(/^2 个对象/).waitFor();
   assert.deepEqual(await sampleInk(), [false, false, false], "全局清除应删除命中的整笔");
   await button(root, "撤销").click();
   await root.getByText(/^3 个对象/).waitFor();
   assert.deepEqual(await sampleInk(), [true, true, true]);
-  await settings.click();
   await button(modes, "局部清除").click();
   assert.equal(await button(rail, "局部清除").getAttribute("aria-pressed"), "true");
   assert.equal(await size.getAttribute("aria-valuenow"), "4");
-  await settings.click();
   await button(root, "清空画布").click();
   await root.getByText(/^0 个对象/).waitFor();
   console.log("OK continuous pen, per-stroke undo/redo, manual tool switch and one-shot rectangle");
+}
+
+async function checkLabels(page) {
+  const text = "框内长文字自动换行，保留原文。\n第二行包含 ABC123 和中文。";
+  const canvas = page.locator("canvas:visible");
+  const { width, height } = await canvas.boundingBox();
+  const edge = () => hasHighlight(canvas, width / 2 - 130, height / 2);
+  await canvas.click();
+  const editor = page.getByLabel("图形文字输入");
+  await editor.fill(text);
+  assert.ok(await edge(), "输入文字时选中的矩形应保持高亮");
+  await editor.press("Enter");
+  await canvas.click({ position: { x: 40, y: 80 } });
+  assert.equal(await edge(), false, "点击空白处应清除高亮");
+  await canvas.click();
+  await page.waitForFunction(value => document.querySelector('textarea[aria-label="图形文字输入"]')?.value === value, text);
+  await editor.press("Enter");
+  const failures = await page.evaluate(async text => {
+    const { BOX_TYPES, drawShape, sceneToSvg } = await import("/packages/react/src/lib/drawing.ts");
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    ctx.canvas.width = 400;
+    ctx.canvas.height = 320;
+    const pixels = () => ctx.getImageData(0, 0, 400, 320).data;
+    return BOX_TYPES.filter(type => {
+      const shape = { id: "label", type, x: 80, y: 80, w: 240, h: 160, strokeWidth: 2,
+        stroke: "#000000", fill: "#ffffff", fontSize: 48, rot: 12 };
+      ctx.clearRect(0, 0, 400, 320);
+      drawShape(ctx, shape);
+      const empty = pixels();
+      ctx.clearRect(0, 0, 400, 320);
+      const labelled = { ...shape, text, textColor: "#2f7d6e" };
+      drawShape(ctx, labelled);
+      const filled = pixels();
+      let ink = 0;
+      for (let i = 0; i < filled.length; i += 4) {
+        if (filled[i + 3] > empty[i + 3]) return true;
+        if (filled[i] < empty[i]) ink++;
+      }
+      const svg = sceneToSvg({ shapes: [labelled], background: "#ffffff" });
+      const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+      if (doc.querySelector("text")?.getAttribute("fill") !== labelled.textColor) return true;
+      const rows = doc.querySelectorAll("tspan");
+      return !ink || rows.length <= 2 || Array.from(rows, row => row.textContent).join("") !== text.replaceAll("\n", "");
+    });
+  }, text);
+  assert.deepEqual(failures, [], "旋转后文字应留在各图形内，SVG 应保留所有文字");
 }
 
 async function run() {
@@ -216,9 +282,38 @@ async function run() {
       await open.click();
       await (await picker).setFiles(input);
     };
+    const box = { ...scene.shapes[0], text: "", x: 0, y: 0, w: 100, h: 80 };
+    await choose(file("layers.json", { background: "#ffffff", shapes: [
+      { ...box, id: "back", fill: "#ff0000" },
+      { ...box, id: "front", x: 50, fill: "#0000ff" },
+    ] }));
+    await p.getByText(/^2 个对象/).waitFor();
+    const drawing = p.locator("canvas:visible");
+    const centerColor = () => drawing.evaluate(async el => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return [...el.getContext("2d").getImageData(el.width / 2, el.height / 2, 1, 1).data].slice(0, 3);
+    });
+    assert.deepEqual(await centerColor(), [0, 0, 255]);
+    await drawing.click();
+    await button(p, "置底").click();
+    assert.deepEqual(await centerColor(), [255, 0, 0]);
+    await button(p, "撤销").click();
+    assert.deepEqual(await centerColor(), [0, 0, 255]);
+    await button(p, "重做").click();
+    assert.deepEqual(await centerColor(), [255, 0, 0]);
     await choose(file("sample.json",scene));
     await p.getByText(/1 个对象/).waitFor();
-    await p.screenshot({path:".test-results/drawing.png"});
+    await checkLabels(p);
+    const colors = ["线条颜色 #bf3b2b", "填充颜色 #2f7d6e", "文字颜色 #ffffff"];
+    await button(p, colors[0]).click();
+    assert.equal(await button(p, "文字颜色 #23262e").getAttribute("aria-pressed"), "true", "旧图修改边框应保留原文字颜色");
+    await button(p, colors[1]).click();
+    await button(p, colors[2]).click();
+    const checkColors = async () => {
+      for (const name of colors) assert.equal(await button(p, name).getAttribute("aria-pressed"), "true", name);
+    };
+    await checkColors();
+    await p.screenshot({path:".test-results/drawing.png", animations:"disabled"});
     await choose(file("invalid.json",{ shapes:[{type:"unknown"}] }));
     await p.getByText(/无法识别画图/).first().waitFor();
     await p.getByText(/1 个对象/).waitFor();
@@ -227,16 +322,31 @@ async function run() {
     const bytes = fs.readFileSync(await (await download).path());
     assert.ok(bytes.includes(Buffer.from("MoZhi.Scene")));
     assert.ok(!bytes.includes(Buffer.from("do-not-overwrite")));
-    await button(p,"设置").click();
     await p.getByRole("switch", {name:"PNG 保留可编辑图形"}).click();
     const flatDownload = p.waitForEvent("download");
     await png.click();
     const flattened = fs.readFileSync(await (await flatDownload).path());
     assert.ok(!flattened.includes(Buffer.from("MoZhi.Scene")));
-    await button(p,"设置").click();
+    const pixels = await p.evaluate(async base64 => {
+      const image = new Image();
+      image.src = "data:image/png;base64," + base64;
+      await image.decode();
+      const ctx = document.createElement("canvas").getContext("2d");
+      ctx.canvas.width = image.width;
+      ctx.canvas.height = image.height;
+      ctx.drawImage(image, 0, 0);
+      const { data } = ctx.getImageData(0, 0, image.width, image.height);
+      const seen = new Set();
+      for (let i = 0; i < data.length; i += 4) seen.add(data[i] * 65536 + data[i + 1] * 256 + data[i + 2]);
+      return [0xbf3b2b, 0x2f7d6e, 0xffffff].every(c => seen.has(c));
+    }, flattened.toString("base64"));
+    assert.ok(pixels, "PNG 应分别绘制边框、填充和文字颜色");
     await button(p,"清空画布").click();
     await choose({ name:"share.png", mimeType:"image/png", buffer:bytes });
     await p.getByText(/1 个对象/).waitFor();
+    await drawing.click();
+    await checkColors();
+    await p.keyboard.press("Enter");
     const plain = flattened;
     await choose({ name:"flat.png", mimeType:"image/png", buffer:plain });
     await p.getByText(/底图 · 0 个对象/).waitFor();
@@ -247,6 +357,8 @@ async function run() {
     await p.reload();
     await p.locator("img.mozhi-draw").last().click();
     await p.getByText(/1 个对象/).waitFor();
+    await drawing.click();
+    await checkColors();
     console.log("OK open, reject invalid, PNG roundtrip, flat image, undo, save and reopen");
     await p.goto(demo);
     const editor = p.frameLocator('iframe[title="墨知编辑器"]');
